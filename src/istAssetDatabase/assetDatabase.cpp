@@ -683,7 +683,7 @@ public:
                 const unsigned int threadsPerWorker =
                     std::max(1u, hwThreads / static_cast<unsigned int>(slotCount));
                 m_workerCommandLine = QuoteWin32Arg(m_workerExePath.native()) +
-                                      L" --worker --imageWidth " + std::to_wstring(kImageWidth) +
+                                      L" --worker --video --imageWidth " + std::to_wstring(kImageWidth) +
                                       L" --threadsPerWorker " + std::to_wstring(threadsPerWorker);
             }
             else {
@@ -765,8 +765,11 @@ public:
             const std::filesystem::path srcPath = directoryPath / PathFromUtf8(fileName);
             std::filesystem::path jpgPath = srcPath;
             jpgPath += L".jpg";
+            std::filesystem::path videoPath = jpgPath;
+            videoPath.replace_extension(L".mp4");
 
-            if (IsScreenshotNewerThanSource(srcPath, jpgPath))
+            if (IsScreenshotNewerThanSource(srcPath, jpgPath) &&
+                IsScreenshotNewerThanSource(srcPath, videoPath))
                 continue;
 
             candidates.push_back(Task{
@@ -905,7 +908,10 @@ private:
 
     void ExecuteScreenshotTask(size_t workerIndex, WorkerSlot& slot, const Task& task)
     {
-        if (m_stopping || IsScreenshotNewerThanSource(task.sourcePath, task.screenshotPath))
+        std::filesystem::path videoPath = task.screenshotPath;
+        videoPath.replace_extension(L".mp4");
+        if (m_stopping || (IsScreenshotNewerThanSource(task.sourcePath, task.screenshotPath) &&
+                IsScreenshotNewerThanSource(task.sourcePath, videoPath)))
             return;
 
         EnsureWorkerProcessStarted(slot);
@@ -916,8 +922,9 @@ private:
         tempPath += L".tmp." + std::to_wstring(::GetCurrentProcessId()) + L"_" +
                     std::to_wstring(workerIndex) + L".jpg";
 
+        std::filesystem::path tempVideoPath = tempPath;
+        tempVideoPath.replace_extension(L".mp4");
         const std::string srcUtf8 = PathToUtf8(task.sourcePath);
-        const std::string dstUtf8 = PathToUtf8(task.screenshotPath);
 
         if (GetLogLevel() >= IAssetDatabase::LogLevel::Info)
             WriteConsoleLine(false, "[Screenshot] Capturing " + srcUtf8);
@@ -935,35 +942,35 @@ private:
         const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - startTime).count();
 
-        if (ok) {
-            bool moved = ::MoveFileExW(
-                             tempPath.c_str(),
-                             task.screenshotPath.c_str(),
-                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-            if (!moved) {
-                ::Sleep(15);
-                moved = ::MoveFileExW(
-                            tempPath.c_str(),
-                            task.screenshotPath.c_str(),
-                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-                if (!moved)
-                    ::DeleteFileW(tempPath.c_str());
-            }
+        const auto publish = [this](const std::filesystem::path& from, const std::filesystem::path& to) {
+            if (::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                return true;
+            ::Sleep(15);
+            if (::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                return true;
+            const DWORD error = ::GetLastError();
+            ::DeleteFileW(from.c_str());
+            if (GetLogLevel() >= IAssetDatabase::LogLevel::Error)
+                WriteConsoleLine(true, "[Screenshot] Failed to save " + PathToUtf8(to) +
+                    " (error " + std::to_string(error) + ")");
+            return false;
+        };
 
-            if (moved) {
-                if (GetLogLevel() >= IAssetDatabase::LogLevel::Info) {
-                    WriteConsoleLine(
-                        false,
-                        "[Screenshot] Saved " + dstUtf8 +
-                            " (" + std::to_string(elapsedMs) + " ms)");
-                }
-            }
-            else if (GetLogLevel() >= IAssetDatabase::LogLevel::Error) {
-                WriteConsoleLine(true, "[Screenshot] Failed to save " + dstUtf8);
-            }
+        if (ok) {
+            const bool videoSaved = publish(tempVideoPath, videoPath);
+            const bool imageSaved = publish(tempPath, task.screenshotPath);
+            if (videoSaved && imageSaved && GetLogLevel() >= IAssetDatabase::LogLevel::Info)
+                WriteConsoleLine(false, "[Screenshot] Saved " + PathToUtf8(task.screenshotPath) +
+                    " and " + PathToUtf8(videoPath) + " (" + std::to_string(elapsedMs) + " ms)");
         }
         else {
-            ::DeleteFileW(tempPath.c_str());
+            ::DeleteFileW(tempVideoPath.c_str());
+            std::error_code ec;
+            if (!workerCrashed && errorMessage.starts_with("Video generation failed: ") &&
+                std::filesystem::is_regular_file(tempPath, ec) && !ec)
+                publish(tempPath, task.screenshotPath);
+            else
+                ::DeleteFileW(tempPath.c_str());
             if (workerCrashed)
                 slot.client.Shutdown(true);
             if (!m_stopping && GetLogLevel() >= IAssetDatabase::LogLevel::Error) {
@@ -1265,6 +1272,7 @@ private:
         svr.set_file_extension_and_mimetype_mapping("json", "application/json; charset=utf-8");
         svr.set_file_extension_and_mimetype_mapping("gltf", "model/gltf+json");
         svr.set_file_extension_and_mimetype_mapping("glb", "model/gltf-binary");
+        svr.set_file_extension_and_mimetype_mapping("mp4", "video/mp4");
         svr.set_file_extension_and_mimetype_mapping("obj", "text/plain; charset=utf-8");
         svr.set_file_extension_and_mimetype_mapping("mtl", "text/plain; charset=utf-8");
 
@@ -1298,13 +1306,6 @@ private:
                 return;
             }
 
-            const std::filesystem::path rootDir = GetRootDirectory();
-            if (!rootDir.empty() && !contents->files.empty()) {
-                const std::filesystem::path dirDiskPath =
-                    normalized->empty() ? rootDir : (rootDir / PathFromUtf8(*normalized));
-                m_screenshotPool.EnqueueDirectoryFiles(dirDiskPath, contents->files);
-            }
-
             nlohmann::json body = {
                 { "dir", *normalized },
                 { "directories", contents->directories },
@@ -1312,6 +1313,59 @@ private:
             };
             res.status = 200;
             res.set_content(body.dump(), "application/json; charset=utf-8");
+        });
+
+        svr.Get(R"(/turntable(?:/.*)?)", [this](const httplib::Request& req, httplib::Response& res) {
+            constexpr std::string_view prefix = "/turntable";
+            const std::string_view assetPath = std::string_view(req.path).substr(prefix.size());
+            const auto normalized = NormalizeRelativeDir(assetPath);
+            if (!normalized || normalized->empty() || assetPath.find('\0') != std::string_view::npos ||
+                assetPath.find(':') != std::string_view::npos) {
+                res.status = 400;
+                return;
+            }
+            const size_t slash = normalized->rfind('/');
+            const std::string dir = slash == std::string::npos ? std::string() : normalized->substr(0, slash);
+            const std::string file = normalized->substr(slash == std::string::npos ? 0 : slash + 1);
+            const auto contents = ListDirectory(dir);
+            if (!contents || !std::binary_search(contents->files.begin(), contents->files.end(), file)) {
+                res.status = 404;
+                return;
+            }
+            const auto root = GetRootDirectory();
+            std::error_code ec;
+            const auto source = std::filesystem::canonical(root / PathFromUtf8(*normalized), ec);
+            if (ec || !std::filesystem::is_regular_file(source, ec) || ec) {
+                res.status = 404;
+                return;
+            }
+            auto rootKey = MakeNormalizedPathKey(root);
+            if (!rootKey.ends_with(L'\\'))
+                rootKey += L'\\';
+            const auto sourceKey = MakeNormalizedPathKey(source);
+            if (!sourceKey.starts_with(rootKey)) {
+                res.status = 403;
+                return;
+            }
+            const auto directory = root / PathFromUtf8(dir);
+            auto image = directory / PathFromUtf8(file);
+            image += L".jpg";
+            auto video = image;
+            video.replace_extension(L".mp4");
+            const auto videoKey = MakeNormalizedPathKey(video);
+            if (!videoKey.starts_with(rootKey)) {
+                res.status = 403;
+                return;
+            }
+            m_screenshotPool.WaitForPendingScreenshot(image);
+            if (!IsScreenshotNewerThanSource(source, video)) {
+                res.status = 503;
+                res.set_header("Cache-Control", "no-store");
+                res.set_content("Turntable video is unavailable", "text/plain; charset=utf-8");
+                return;
+            }
+            std::string videoSubPath = *normalized + ".mp4";
+            ServeStaticFileFromRoot(root, videoSubPath, false, req, res);
         });
 
         svr.Get(R"(/files(?:/.*)?)", [this](const httplib::Request& req, httplib::Response& res) {
@@ -1452,6 +1506,27 @@ private:
 
         if (waitForPendingScreenshot &&
             ToLowerAscii(PathToUtf8(targetPath.extension())) == ".jpg") {
+            std::string sourceSubPath = *normalized;
+            sourceSubPath.resize(sourceSubPath.size() - 4);
+            const size_t slash = sourceSubPath.rfind('/');
+            const std::string dir = slash == std::string::npos ? std::string() : sourceSubPath.substr(0, slash);
+            const std::string file = sourceSubPath.substr(slash == std::string::npos ? 0 : slash + 1);
+            const auto contents = ListDirectory(dir);
+            if (contents && std::binary_search(contents->files.begin(), contents->files.end(), file)) {
+                const auto source = std::filesystem::canonical(baseDir / PathFromUtf8(sourceSubPath), ec);
+                auto rootKey = MakeNormalizedPathKey(baseDir);
+                if (!rootKey.ends_with(L'\\'))
+                    rootKey += L'\\';
+                auto videoPath = targetPath;
+                videoPath.replace_extension(L".mp4");
+                if (ec || !MakeNormalizedPathKey(source).starts_with(rootKey) ||
+                    !MakeNormalizedPathKey(targetPath).starts_with(rootKey) ||
+                    !MakeNormalizedPathKey(videoPath).starts_with(rootKey)) {
+                    res.status = 403;
+                    return;
+                }
+                m_screenshotPool.EnqueueDirectoryFiles(baseDir / PathFromUtf8(dir), { file });
+            }
             m_screenshotPool.WaitForPendingScreenshot(targetPath);
         }
 

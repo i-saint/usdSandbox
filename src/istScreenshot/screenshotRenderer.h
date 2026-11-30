@@ -21,7 +21,7 @@ struct RenderOptions
     bool enableUsdDrawModes = true;
     bool cameraLightEnabled = true;
     bool domeLightVisibility = false;
-    bool videoEnabled = true;
+    bool videoEnabled = false;
     std::vector<std::string> purposes = { "render" };
     unsigned int threadsPerWorker = 0;
 };

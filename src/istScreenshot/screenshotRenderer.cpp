@@ -755,6 +755,8 @@ bool ScreenshotRenderer::Render(
         videoPath.replace_extension(L".mp4");
         if (!RenderTurntable(stage, timeCode, purposeTokens, width, height, m_options,
                 screenshotCamera, recorder, videoPath, errorMessage)) {
+            if (errorMessage)
+                *errorMessage = "Video generation failed: " + *errorMessage;
             errorMark.Clear();
             return false;
         }
