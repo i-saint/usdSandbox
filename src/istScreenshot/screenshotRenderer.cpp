@@ -44,6 +44,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <sstream>
 #include <vector>
@@ -129,7 +130,9 @@ static GfCamera ComputeAutoFrameCamera(
     UsdTimeCode timeCode,
     const TfTokenVector& includedPurposes,
     size_t imageWidth,
-    size_t imageHeight)
+    size_t imageHeight,
+    bool allAround = false,
+    GfVec3d* outCenter = nullptr)
 {
     TfTokenVector bboxPurposes = { UsdGeomTokens->default_ };
     for (const TfToken& p : includedPurposes) {
@@ -199,7 +202,16 @@ static GfCamera ComputeAutoFrameCamera(
         distance = (metersPerUnit > 0.0) ? (1.0 / metersPerUnit) : 100.0;
     }
 
-    const double radius = std::max(body.GetSize().GetLength() * 0.5, 1e-3);
+    double radius = std::max(body.GetSize().GetLength() * 0.5, 1e-3);
+    if (allAround) {
+        for (int i = 0; i < 8; ++i)
+            radius = std::max(radius, (body.GetCorner(i) - center).GetLength());
+        const double halfFov = std::min(fovH, fovV) * 0.5;
+        if (halfFov > 1e-6)
+            distance = std::max(distance, radius * kMargin / std::sin(halfFov));
+    }
+    if (outCenter)
+        *outCenter = center;
     const float nearClip = static_cast<float>(std::max(std::max((distance - radius) * 0.1, distance * 1e-4), 1e-6));
     const float farClip = static_cast<float>(std::max((distance + radius) * 10.0, static_cast<double>(nearClip) * 1000.0));
     gfCamera.SetClippingRange(GfRange1f(nearClip, farClip));
@@ -384,6 +396,187 @@ static bool CompositeBackgroundAndWrite(
     return writer->Write(writeSpec);
 }
 
+static bool RenderTurntable(
+    const UsdStageRefPtr& stage,
+    UsdTimeCode timeCode,
+    const TfTokenVector& purposes,
+    size_t width,
+    size_t height,
+    const RenderOptions& options,
+    UsdGeomCamera& camera,
+    UsdAppUtilsFrameRecorder& recorder,
+    const std::filesystem::path& outputPath,
+    std::string* errorMessage)
+{
+    constexpr int frameCount = 60;
+    const std::filesystem::path ffmpegPath = L"D:\\bin\\ffmpeg\\bin\\ffmpeg.exe";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(ffmpegPath, ec)) {
+        if (errorMessage)
+            *errorMessage = "FFmpeg not found: " + PathToUtf8(ffmpegPath);
+        return false;
+    }
+
+    std::filesystem::path tempDir;
+    for (unsigned int attempt = 0; attempt < 1000; ++attempt) {
+        tempDir = outputPath.parent_path() / (L".__usdss_video_" +
+            std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(attempt));
+        if (std::filesystem::create_directory(tempDir, ec))
+            break;
+        if (ec) {
+            if (errorMessage)
+                *errorMessage = "Failed to create video temporary directory: " + ec.message();
+            return false;
+        }
+        tempDir.clear();
+    }
+    if (tempDir.empty()) {
+        if (errorMessage)
+            *errorMessage = "Could not allocate a video temporary directory.";
+        return false;
+    }
+
+    struct TempDirectoryGuard
+    {
+        std::filesystem::path path;
+        ~TempDirectoryGuard()
+        {
+            std::error_code error;
+            for (const auto& entry : std::filesystem::directory_iterator(path, error)) {
+                if (error)
+                    break;
+                std::filesystem::remove(entry.path(), error);
+            }
+            std::filesystem::remove(path, error);
+        }
+    } tempGuard{ tempDir };
+
+    GfVec3d center;
+    GfCamera orbitCamera = ComputeAutoFrameCamera(stage, timeCode, purposes, width, height, true, &center);
+    const GfMatrix4d initialTransform = orbitCamera.GetTransform();
+    const GfVec3d upAxis = UsdGeomGetStageUpAxis(stage) == UsdGeomTokens->z
+        ? GfVec3d::ZAxis() : GfVec3d::YAxis();
+    const std::string rawPath = PathToUtf8(tempDir / L"raw.png");
+    const bool isSRGB = options.colorCorrectionMode == "sRGB";
+    for (int frame = 0; frame < frameCount; ++frame) {
+        const double angle = 360.0 * frame / frameCount;
+        const GfMatrix4d rotation = GfMatrix4d(1.0).SetTranslate(-center) *
+            GfMatrix4d(1.0).SetRotate(GfRotation(upAxis, angle)) *
+            GfMatrix4d(1.0).SetTranslate(center);
+        orbitCamera.SetTransform(initialTransform * rotation);
+        {
+            UsdEditContext editContext(stage, stage->GetSessionLayer());
+            camera.SetFromCamera(orbitCamera, timeCode);
+        }
+        const std::wstring frameName = L"frame" + (frame < 10 ? std::wstring(L"0") : std::wstring()) +
+            std::to_wstring(frame) + L".png";
+        const std::string framePath = PathToUtf8(tempDir / frameName);
+        if (!recorder.Record(stage, camera, timeCode, rawPath) ||
+            !CompositeBackgroundAndWrite(rawPath, framePath, ".png", options.backgroundColor, isSRGB)) {
+            if (errorMessage)
+                *errorMessage = "Failed to render video frame " + std::to_string(frame) + ".";
+            return false;
+        }
+    }
+
+    std::wstring inputPattern = std::filesystem::absolute(tempDir).native();
+    size_t pos = 0;
+    while ((pos = inputPattern.find(L'%', pos)) != std::wstring::npos) {
+        inputPattern.insert(pos, 1, L'%');
+        pos += 2;
+    }
+    inputPattern += L"\\frame%02d.png";
+    const std::filesystem::path encodedPath = std::filesystem::absolute(tempDir / L"encoded.mp4");
+    const std::filesystem::path logPath = tempDir / L"ffmpeg.log";
+    std::wstring command = L"\"" + ffmpegPath.native() + L"\" -hide_banner -loglevel error -nostdin -y -framerate 30 -start_number 0 -i \"" +
+        inputPattern + L"\" -frames:v 60 -an -c:v libx264 -pix_fmt yuv420p -vf \"pad=ceil(iw/2)*2:ceil(ih/2)*2\" -movflags +faststart \"" +
+        encodedPath.native() + L"\"";
+    SECURITY_ATTRIBUTES security{};
+    security.nLength = sizeof(security);
+    security.bInheritHandle = TRUE;
+    HANDLE nullHandle = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE logHandle = CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+        &security, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (nullHandle == INVALID_HANDLE_VALUE || logHandle == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        if (nullHandle != INVALID_HANDLE_VALUE)
+            CloseHandle(nullHandle);
+        if (logHandle != INVALID_HANDLE_VALUE)
+            CloseHandle(logHandle);
+        if (errorMessage)
+            *errorMessage = "Failed to create FFmpeg process handles (error " + std::to_string(error) + ").";
+        return false;
+    }
+
+    SIZE_T attributeSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeSize);
+    std::vector<unsigned char> attributeBuffer(attributeSize);
+    auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeBuffer.data());
+    const bool attributesInitialized = InitializeProcThreadAttributeList(attributes, 1, 0, &attributeSize) != FALSE;
+    HANDLE handles[] = { nullHandle, logHandle };
+    if (!attributesInitialized || !UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            handles, sizeof(handles), nullptr, nullptr)) {
+        const DWORD error = GetLastError();
+        if (attributesInitialized)
+            DeleteProcThreadAttributeList(attributes);
+        CloseHandle(nullHandle);
+        CloseHandle(logHandle);
+        if (errorMessage)
+            *errorMessage = "Failed to configure FFmpeg process handles (error " + std::to_string(error) + ").";
+        return false;
+    }
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = nullHandle;
+    startup.StartupInfo.hStdOutput = nullHandle;
+    startup.StartupInfo.hStdError = logHandle;
+    startup.lpAttributeList = attributes;
+    PROCESS_INFORMATION process{};
+    const BOOL created = CreateProcessW(ffmpegPath.c_str(), command.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &process);
+    const DWORD createError = created ? ERROR_SUCCESS : GetLastError();
+    DeleteProcThreadAttributeList(attributes);
+    CloseHandle(nullHandle);
+    CloseHandle(logHandle);
+    if (!created) {
+        if (errorMessage)
+            *errorMessage = "Failed to start FFmpeg (error " + std::to_string(createError) + ").";
+        return false;
+    }
+    CloseHandle(process.hThread);
+    const DWORD waitResult = WaitForSingleObject(process.hProcess, INFINITE);
+    const DWORD waitError = waitResult == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+    DWORD exitCode = 0;
+    const bool gotExitCode = GetExitCodeProcess(process.hProcess, &exitCode) != FALSE;
+    const DWORD exitError = gotExitCode ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(process.hProcess);
+    if (waitResult != WAIT_OBJECT_0 || !gotExitCode || exitCode != 0) {
+        if (errorMessage) {
+            if (waitResult != WAIT_OBJECT_0)
+                *errorMessage = "Failed to wait for FFmpeg (error " + std::to_string(waitError) + ").";
+            else if (!gotExitCode)
+                *errorMessage = "Failed to get FFmpeg exit code (error " + std::to_string(exitError) + ").";
+            else {
+                *errorMessage = "FFmpeg failed (exit code " + std::to_string(exitCode) + ").";
+                std::ifstream log(logPath);
+                std::string line;
+                if (std::getline(log, line) && !line.empty())
+                    *errorMessage += " " + line;
+            }
+        }
+        return false;
+    }
+    if (!MoveFileExW(encodedPath.c_str(), outputPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (errorMessage)
+            *errorMessage = "Failed to save video: " + PathToUtf8(outputPath) +
+                " (error " + std::to_string(GetLastError()) + ").";
+        return false;
+    }
+    return true;
+}
+
 bool ScreenshotRenderer::Initialize(const RenderOptions& options, std::string* errorMessage)
 {
     m_options = options;
@@ -437,6 +630,11 @@ bool ScreenshotRenderer::Render(
     }
 
     const std::filesystem::path outFsPath = PathFromUtf8(outputImagePath);
+    if (m_options.videoEnabled && ToLowerAscii(PathToUtf8(outFsPath.extension())) == ".mp4") {
+        if (errorMessage)
+            *errorMessage = "The screenshot output must not have an .mp4 extension: " + outputImagePath;
+        return false;
+    }
     if (outFsPath.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(outFsPath.parent_path(), ec);
@@ -550,6 +748,16 @@ bool ScreenshotRenderer::Render(
             *errorMessage = CollectErrors(errorMark, "Failed to composite background: " + outputImagePath);
         errorMark.Clear();
         return false;
+    }
+
+    if (m_options.videoEnabled) {
+        std::filesystem::path videoPath = outFsPath;
+        videoPath.replace_extension(L".mp4");
+        if (!RenderTurntable(stage, timeCode, purposeTokens, width, height, m_options,
+                screenshotCamera, recorder, videoPath, errorMessage)) {
+            errorMark.Clear();
+            return false;
+        }
     }
 
     errorMark.Clear();

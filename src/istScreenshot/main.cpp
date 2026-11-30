@@ -129,7 +129,7 @@ static void PrintUsage()
         "  -o, --outputDir <dir>           Output directory for --list or multiple input files\n"
         "  --format <ext>                  Output image extension for directory/list mode (default: png)\n"
         "  --ext <e1,e2,...>               Input extensions for directory scan (default: usd,usda,usdc,usdz)\n"
-        "  --skipExisting                  Skip tasks whose output image already exists\n"
+        "  --skipExisting                  Skip tasks whose requested outputs already exist\n"
         "  --inProcess                     Render directly in the current process without spawning workers\n"
         "  --worker                        Run as stdin/stdout worker process\n"
         "  --verbose                       Forward worker stderr and extra diagnostics\n"
@@ -147,6 +147,7 @@ static void PrintUsage()
         "  --disableDrawMode               Ignore USD draw modes\n"
         "  --disableCameraLight            Disable built-in camera headlight\n"
         "  --enableDomeLightVisibility     Draw dome light texture into background\n"
+        "  --video                         Also write a 30 fps, 2 second turntable MP4\n"
         "\n"
         "Worker Stdin/Stdout Protocol (--worker):\n"
         "  Startup output: @@READY\\n (or @@ERR\\t<reason>\\n)\n"
@@ -227,6 +228,9 @@ static bool ParseCommandLine(const std::vector<std::string>& args, CliConfig* cf
         }
         else if (arg == "--enableDomeLightVisibility") {
             cfg->render.domeLightVisibility = true;
+        }
+        else if (arg == "--video") {
+            cfg->render.videoEnabled = true;
         }
         else if (arg == "-j" || arg == "--jobs") {
             std::string val;
@@ -515,12 +519,46 @@ static bool CollectTasks(
     }
 
     size_t skipped = 0;
+    std::unordered_set<std::wstring> videoPaths;
     outTasks->clear();
     outTasks->reserve(rawTasks.size());
     for (ScreenshotTask& task : rawTasks) {
+        const std::filesystem::path imagePath = PathFromUtf8(task.outputImagePath);
+        std::filesystem::path videoPath = imagePath;
+        videoPath.replace_extension(L".mp4");
+        if (cfg.render.videoEnabled && ToLowerAscii(PathToUtf8(imagePath.extension())) == ".mp4") {
+            *errorMsg = "The screenshot output must not have an .mp4 extension: " + task.outputImagePath;
+            return false;
+        }
+        if (cfg.render.videoEnabled) {
+            std::error_code ec;
+            std::wstring key = std::filesystem::absolute(videoPath, ec).lexically_normal().native();
+            if (ec) {
+                *errorMsg = "Failed to resolve video output: " + PathToUtf8(videoPath) + ": " + ec.message();
+                return false;
+            }
+            CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
+            if (!videoPaths.insert(std::move(key)).second) {
+                *errorMsg = "Duplicate video output: " + PathToUtf8(videoPath);
+                return false;
+            }
+        }
         if (cfg.skipExisting) {
             std::error_code ec;
-            if (std::filesystem::exists(PathFromUtf8(task.outputImagePath), ec)) {
+            const bool imageExists = std::filesystem::exists(imagePath, ec);
+            if (ec) {
+                *errorMsg = "Failed to check output: " + task.outputImagePath + ": " + ec.message();
+                return false;
+            }
+            bool videoExists = true;
+            if (cfg.render.videoEnabled) {
+                videoExists = std::filesystem::exists(videoPath, ec);
+                if (ec) {
+                    *errorMsg = "Failed to check video output: " + PathToUtf8(videoPath) + ": " + ec.message();
+                    return false;
+                }
+            }
+            if (imageExists && videoExists) {
                 ++skipped;
                 continue;
             }

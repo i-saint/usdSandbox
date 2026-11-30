@@ -132,6 +132,8 @@ static std::wstring BuildWorkerCommandLine(const std::wstring& exePath, const Re
         args.push_back(L"--disableCameraLight");
     if (opts.domeLightVisibility)
         args.push_back(L"--enableDomeLightVisibility");
+    if (opts.videoEnabled)
+        args.push_back(L"--video");
 
     {
         std::string joinedPurposes;
