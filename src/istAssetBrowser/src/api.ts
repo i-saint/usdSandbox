@@ -72,6 +72,13 @@ export function buildModelPreviewUrl(baseUrl: string, dir: string, fileName: str
   return buildAssetUrl(baseUrl, dir, `${fileName}.glb`)
 }
 
+export function buildTurntableUrl(baseUrl: string, dir: string, fileName: string, reloadToken = 0): string {
+  const segments = dir ? dir.split('/').filter(Boolean).map(encodeURIComponent) : []
+  segments.push(encodeURIComponent(fileName))
+  const url = `${normalizeBaseUrl(baseUrl)}/turntable/${segments.join('/')}`
+  return reloadToken > 0 ? `${url}?r=${reloadToken}` : url
+}
+
 function buildAssetUrl(baseUrl: string, dir: string, fileName: string): string {
   const segments = dir ? dir.split('/').filter(Boolean).map(encodeURIComponent) : []
   segments.push(encodeURIComponent(fileName))

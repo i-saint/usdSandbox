@@ -6,13 +6,35 @@ import Tag from 'primevue/tag'
 const props = defineProps<{
   fileName: string
   screenshotUrl: string
+  videoUrl: string
   cardWidth: number
+  videoEnabled: boolean
 }>()
 
 const emit = defineEmits<{ preview: [] }>()
 
 const imgRef = ref<HTMLImageElement | null>(null)
 const imageState = ref<'loading' | 'loaded' | 'error'>('loading')
+const hovering = ref(false)
+const videoPlaying = ref(false)
+const videoError = ref(false)
+
+watch(() => [props.videoUrl, props.videoEnabled], () => {
+  videoPlaying.value = false
+  videoError.value = false
+})
+
+function leaveCard() {
+  hovering.value = false
+  videoPlaying.value = false
+  videoError.value = false
+}
+
+function onVideoError() {
+  videoPlaying.value = false
+  videoError.value = true
+  console.warn(`Turntable video unavailable: ${props.videoUrl}`)
+}
 
 function checkAlreadyLoaded() {
   const el = imgRef.value
@@ -62,6 +84,8 @@ function onError() {
     role="button"
     tabindex="0"
     :aria-label="`${fileName} のプレビュー`"
+    @mouseenter="hovering = true"
+    @mouseleave="leaveCard"
     @click="emit('preview')"
     @keydown.enter.prevent="emit('preview')"
     @keydown.space.prevent="emit('preview')"
@@ -91,6 +115,21 @@ function onError() {
         <i class="pi pi-box" style="font-size: 2rem" />
         <span>No Preview</span>
       </div>
+
+      <video
+        v-if="hovering && videoEnabled && imageState === 'loaded' && !videoError"
+        :key="videoUrl"
+        :src="videoUrl"
+        class="thumb-video"
+        :class="{ 'is-playing': videoPlaying }"
+        autoplay
+        muted
+        loop
+        playsinline
+        preload="auto"
+        @playing="videoPlaying = true"
+        @error="onVideoError"
+      />
 
       <Tag :value="extensionLabel" :severity="tagSeverity" class="ext-badge" />
     </div>
@@ -140,6 +179,21 @@ function onError() {
 
 .thumb-img.is-loading {
   opacity: 0;
+}
+
+.thumb-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+.thumb-video.is-playing {
+  opacity: 1;
 }
 
 .thumb-overlay {

@@ -19,6 +19,7 @@ import {
   buildDirectoryTree,
   buildModelPreviewUrl,
   buildScreenshotUrl,
+  buildTurntableUrl,
   dirToTreeKey,
   fetchDirectories,
   fetchDirectoryList,
@@ -290,7 +291,9 @@ onMounted(() => {
                 :key="`${currentDir}/${fileName}`"
                 :fileName="fileName"
                 :screenshotUrl="getScreenshotUrl(fileName)"
+                :videoUrl="buildTurntableUrl(activeServerUrl, currentDir, fileName, reloadToken)"
                 :cardWidth="cardWidth"
+                :videoEnabled="!previewAsset"
                 @preview="openPreview(fileName)"
               />
             </div>
