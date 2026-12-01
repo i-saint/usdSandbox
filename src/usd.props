@@ -1,7 +1,9 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
-    <UsdSdkRoot>$(SolutionDir)externals\usd</UsdSdkRoot>
+    <UsdSdkRoot Condition="'$(UsdSdkRoot)' == '' and Exists('$(MSBuildThisFileDirectory)..\externals\usd')">$(MSBuildThisFileDirectory)..\externals\usd</UsdSdkRoot>
+    <UsdSdkRoot Condition="'$(UsdSdkRoot)' == '' and Exists('$(SolutionDir)externals\usd')">$(SolutionDir)externals\usd</UsdSdkRoot>
+    <UsdSdkRoot Condition="'$(UsdSdkRoot)' == ''">$(SolutionDir)externals\usd</UsdSdkRoot>
     <PythonIncludeDir Condition="'$(PythonIncludeDir)' == ''">$(LOCALAPPDATA)\Programs\Python\Python314\include</PythonIncludeDir>
   </PropertyGroup>
   <ItemDefinitionGroup>
