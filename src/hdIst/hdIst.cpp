@@ -1,6 +1,8 @@
 ﻿#include "pxr/pxr.h"
+#include "hdIst_vulkan.h"
 #include "pxr/base/gf/matrix4d.h"
 #include "pxr/base/gf/vec3f.h"
+#include "pxr/base/gf/vec4d.h"
 #include "pxr/base/gf/vec4f.h"
 #include "pxr/base/tf/diagnostic.h"
 #include "pxr/base/vt/array.h"
@@ -245,7 +247,7 @@ protected:
     void _Execute(HdRenderPassStateSharedPtr const& renderPassState,
                   TfTokenVector const& renderTags) override
     {
-        if (!renderPassState || !_InitializeGlResources()) {
+        if (!renderPassState) {
             return;
         }
 
@@ -253,6 +255,66 @@ protected:
         glGetIntegerv(GL_VIEWPORT, viewport);
         if (viewport[2] <= 0 || viewport[3] <= 0 ||
             !_EnsureFramebuffer(viewport[2], viewport[3])) {
+            return;
+        }
+
+        auto drawItems = GetRenderIndex()->GetDrawItems(GetRprimCollection(), renderTags);
+        VtVec3fArray vulkanPoints;
+        for (HdDrawItem const* drawItem : drawItems) {
+            auto const* pointItem = dynamic_cast<HdIstDrawItem const*>(drawItem);
+            if (!pointItem || !pointItem->GetVisible()) {
+                continue;
+            }
+            GfMatrix4d const transform = pointItem->GetTransform();
+            for (GfVec3f const& point : pointItem->GetPoints()) {
+                GfVec4d worldPoint = GfVec4d(point[0], point[1], point[2], 1.0) * transform;
+                vulkanPoints.emplace_back(static_cast<float>(worldPoint[0]),
+                                          static_cast<float>(worldPoint[1]),
+                                          static_cast<float>(worldPoint[2]));
+            }
+        }
+        if (!vulkanPoints.empty()) {
+            if (!_vulkanRenderer) {
+                _vulkanRenderer = CreateHdIstVulkanRenderer();
+            }
+            std::vector<std::uint8_t> pixels;
+            GfMatrix4d const mvp = renderPassState->GetWorldToViewMatrix() *
+                                   renderPassState->GetProjectionMatrix();
+            if (_vulkanRenderer && _vulkanRenderer->Render(
+                    vulkanPoints, mvp, viewport[2], viewport[3], &pixels)) {
+                GLint previousTexture = 0;
+                GLint previousPack = 4;
+                glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+                glGetIntegerv(GL_UNPACK_ALIGNMENT, &previousPack);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glBindTexture(GL_TEXTURE_2D, _colorTexture);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, viewport[2], viewport[3],
+                                GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+                glBindTexture(GL_TEXTURE_2D, previousTexture);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, previousPack);
+                for (HdRenderPassAovBinding const& binding : renderPassState->GetAovBindings()) {
+                    if (binding.aovName == HdAovTokens->color) {
+                        if (auto* buffer = dynamic_cast<HdIstRenderBuffer*>(binding.renderBuffer)) {
+                            buffer->SetRgba8Pixels(pixels, viewport[2], viewport[3]);
+                        }
+                    }
+                }
+                GLint previousDrawFramebuffer = 0;
+                GLint previousReadFramebuffer = 0;
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFramebuffer);
+                glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFramebuffer);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, _framebuffer);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDrawFramebuffer);
+                glBlitFramebuffer(0, 0, viewport[2], viewport[3],
+                                  viewport[0], viewport[1],
+                                  viewport[0] + viewport[2], viewport[1] + viewport[3],
+                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, previousReadFramebuffer);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDrawFramebuffer);
+                return;
+            }
+        }
+        if (!_InitializeGlResources()) {
             return;
         }
 
@@ -298,7 +360,6 @@ protected:
 
         GfMatrix4d const worldToView = renderPassState->GetWorldToViewMatrix();
         GfMatrix4d const projection = renderPassState->GetProjectionMatrix();
-        auto drawItems = GetRenderIndex()->GetDrawItems(GetRprimCollection(), renderTags);
 
         for (HdDrawItem const* drawItem : drawItems) {
             auto const* pointItem = dynamic_cast<HdIstDrawItem const*>(drawItem);
@@ -538,6 +599,7 @@ void main()
     GLint _mvpLocation = -1;
     GLsizei _framebufferWidth = 0;
     GLsizei _framebufferHeight = 0;
+    std::shared_ptr<HdIstVulkanRenderer> _vulkanRenderer;
 };
 
 class HdIstRenderDelegate final : public HdRenderDelegate

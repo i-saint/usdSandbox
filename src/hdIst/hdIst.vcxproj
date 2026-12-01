@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|x64">
@@ -33,6 +33,8 @@
   <PropertyGroup>
     <OutDir>$(ProjectDir)..\..\_bin\$(Platform)_$(Configuration)\</OutDir>
     <IntDir>$(ProjectDir)..\..\_tmp\$(Platform)_$(Configuration)_$(ProjectName)\</IntDir>
+    <VulkanSdkRoot Condition="'$(VulkanSdkRoot)' == '' and '$(VULKAN_SDK)' != ''">$(VULKAN_SDK)</VulkanSdkRoot>
+    <VulkanSdkRoot Condition="'$(VulkanSdkRoot)' == ''">D:\VulkanSDK\1.4.357.0</VulkanSdkRoot>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -44,19 +46,36 @@
       <DisableSpecificWarnings>4244;4273;4305;4996;%(DisableSpecificWarnings)</DisableSpecificWarnings>
       <AdditionalOptions>/utf-8 /Zc:inline- %(AdditionalOptions)</AdditionalOptions>
       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
+      <AdditionalIncludeDirectories>$(VulkanSdkRoot)\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
-      <AdditionalDependencies>opengl32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>opengl32.lib;vulkan-1.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(VulkanSdkRoot)\Lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="hdIst.cpp" />
+    <ClCompile Include="hdIst_vulkan.cpp" />
+    <ClInclude Include="hdIst_vulkan.h" />
+    <ClInclude Include="hdIst_point_vert_spv.h" />
+    <ClInclude Include="hdIst_point_frag_spv.h" />
+    <None Include="hdIst_point.vert" />
+    <None Include="hdIst_point.frag" />
+    <None Include="normalize_glsl.ps1" />
     <None Include="plugInfo.json" />
+    <None Include="spv_to_header.ps1" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="CompileHdIstShaders" BeforeTargets="ClCompile" Inputs="$(ProjectDir)hdIst_point.vert;$(ProjectDir)hdIst_point.frag;$(ProjectDir)spv_to_header.ps1" Outputs="$(ProjectDir)hdIst_point_vert_spv.h;$(ProjectDir)hdIst_point_frag_spv.h">
+    <MakeDir Directories="$(IntDir)shaders" />
+    <Exec Command="&quot;$(VulkanSdkRoot)\Bin\glslc.exe&quot; --target-env=vulkan1.0 -fshader-stage=vert &quot;$(ProjectDir)hdIst_point.vert&quot; -o &quot;$(IntDir)shaders\hdIst_point.vert.spv&quot;" />
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)spv_to_header.ps1&quot; -InputPath &quot;$(IntDir)shaders\hdIst_point.vert.spv&quot; -OutputPath &quot;$(ProjectDir)hdIst_point_vert_spv.h&quot; -Symbol kHdIstPointVertSpv" />
+    <Exec Command="&quot;$(VulkanSdkRoot)\Bin\glslc.exe&quot; --target-env=vulkan1.0 -fshader-stage=frag &quot;$(ProjectDir)hdIst_point.frag&quot; -o &quot;$(IntDir)shaders\hdIst_point.frag.spv&quot;" />
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)spv_to_header.ps1&quot; -InputPath &quot;$(IntDir)shaders\hdIst_point.frag.spv&quot; -OutputPath &quot;$(ProjectDir)hdIst_point_frag_spv.h&quot; -Symbol kHdIstPointFragSpv" />
+  </Target>
   <Target Name="CopyHdIstPluginMetadata" AfterTargets="Build">
     <MakeDir Directories="$(OutDir)hdIst" />
     <ReadLinesFromFile File="$(ProjectDir)plugInfo.json">
