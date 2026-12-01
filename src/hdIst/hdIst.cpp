@@ -1,11 +1,11 @@
 ﻿#include "pxr/pxr.h"
 #include "pxr/base/gf/matrix4d.h"
 #include "pxr/base/gf/vec3f.h"
-#include "pxr/base/gf/vec4d.h"
 #include "pxr/base/gf/vec4f.h"
 #include "pxr/base/tf/diagnostic.h"
 #include "pxr/base/vt/array.h"
 #include "pxr/imaging/hd/basisCurves.h"
+#include "pxr/imaging/hd/camera.h"
 #include "pxr/imaging/hd/changeTracker.h"
 #include "pxr/imaging/hd/drawItem.h"
 #include "pxr/imaging/hd/mesh.h"
@@ -25,6 +25,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -259,6 +260,10 @@ protected:
         GLint previousVertexArray = 0;
         GLint previousArrayBuffer = 0;
         GLint previousDepthFunc = GL_LESS;
+        GLint previousBlendSrcRgb = GL_ONE;
+        GLint previousBlendDstRgb = GL_ZERO;
+        GLint previousBlendSrcAlpha = GL_ONE;
+        GLint previousBlendDstAlpha = GL_ZERO;
         GLint previousDrawFramebuffer = 0;
         GLint previousReadFramebuffer = 0;
         GLboolean previousDepthMask = GL_TRUE;
@@ -269,6 +274,10 @@ protected:
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &previousVertexArray);
         glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &previousArrayBuffer);
         glGetIntegerv(GL_DEPTH_FUNC, &previousDepthFunc);
+        glGetIntegerv(GL_BLEND_SRC_RGB, &previousBlendSrcRgb);
+        glGetIntegerv(GL_BLEND_DST_RGB, &previousBlendDstRgb);
+        glGetIntegerv(GL_BLEND_SRC_ALPHA, &previousBlendSrcAlpha);
+        glGetIntegerv(GL_BLEND_DST_ALPHA, &previousBlendDstAlpha);
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFramebuffer);
         glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFramebuffer);
         glGetBooleanv(GL_DEPTH_WRITEMASK, &previousDepthMask);
@@ -278,11 +287,11 @@ protected:
         constexpr GLfloat clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         glClearBufferfv(GL_COLOR, 0, clearColor);
         glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
-        glDisable(GL_BLEND);
-        glEnable(GL_DEPTH_TEST);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        glDisable(GL_DEPTH_TEST);
         glEnable(GL_PROGRAM_POINT_SIZE);
-        glDepthMask(GL_TRUE);
-        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_FALSE);
         glUseProgram(_program);
         glBindVertexArray(_vertexArray);
         glBindBuffer(GL_ARRAY_BUFFER, _vertexBuffer);
@@ -290,13 +299,13 @@ protected:
         GfMatrix4d const worldToView = renderPassState->GetWorldToViewMatrix();
         GfMatrix4d const projection = renderPassState->GetProjectionMatrix();
         auto drawItems = GetRenderIndex()->GetDrawItems(GetRprimCollection(), renderTags);
+
         for (HdDrawItem const* drawItem : drawItems) {
             auto const* pointItem = dynamic_cast<HdIstDrawItem const*>(drawItem);
             if (!pointItem || !pointItem->GetVisible() ||
                 pointItem->GetPoints().empty()) {
                 continue;
             }
-
             GfMatrix4d const mvp =
                 pointItem->GetTransform() * worldToView * projection;
             GLfloat matrix[16];
@@ -314,12 +323,13 @@ protected:
                          points.data(), GL_STREAM_DRAW);
             glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(points.size()));
         }
-
         glBindBuffer(GL_ARRAY_BUFFER, previousArrayBuffer);
         glBindVertexArray(previousVertexArray);
         glUseProgram(previousProgram);
         glDepthFunc(previousDepthFunc);
         glDepthMask(previousDepthMask);
+        glBlendFuncSeparate(previousBlendSrcRgb, previousBlendDstRgb,
+                            previousBlendSrcAlpha, previousBlendDstAlpha);
         depthEnabled ? glEnable(GL_DEPTH_TEST) : glDisable(GL_DEPTH_TEST);
         blendEnabled ? glEnable(GL_BLEND) : glDisable(GL_BLEND);
         pointSizeEnabled ? glEnable(GL_PROGRAM_POINT_SIZE)
@@ -333,7 +343,6 @@ protected:
         glReadPixels(0, 0, viewport[2], viewport[3],
                      GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
         glPixelStorei(GL_PACK_ALIGNMENT, previousPackAlignment);
-
         for (HdRenderPassAovBinding const& binding : renderPassState->GetAovBindings()) {
             if (binding.aovName == HdAovTokens->color) {
                 if (auto* buffer = dynamic_cast<HdIstRenderBuffer*>(binding.renderBuffer)) {
@@ -453,7 +462,7 @@ uniform mat4 modelViewProjection;
 void main()
 {
     gl_Position = modelViewProjection * vec4(position, 1.0);
-    gl_PointSize = 4.0;
+    gl_PointSize = 2.0;
 }
 )";
         static constexpr char fragmentSource[] = R"(
@@ -461,7 +470,7 @@ void main()
 out vec4 color;
 void main()
 {
-    color = vec4(1.0, 0.6, 0.2, 1.0);
+    color = vec4(0.15, 0.3, 1.0, 0.025);
 }
 )";
 
@@ -534,11 +543,16 @@ void main()
 class HdIstRenderDelegate final : public HdRenderDelegate
 {
 public:
-    HdIstRenderDelegate() = default;
+    HdIstRenderDelegate()
+    {
+        _ConfigureRepresentations();
+    }
+
     explicit HdIstRenderDelegate(HdRenderSettingsMap const& settingsMap)
         : HdRenderDelegate()
     {
         (void)settingsMap;
+        _ConfigureRepresentations();
     }
 
     ~HdIstRenderDelegate() override = default;
@@ -555,8 +569,8 @@ public:
 
     const TfTokenVector& GetSupportedSprimTypes() const override
     {
-        static const TfTokenVector empty;
-        return empty;
+        static const TfTokenVector supported = {HdPrimTypeTokens->camera};
+        return supported;
     }
 
     const TfTokenVector& GetSupportedBprimTypes() const override
@@ -621,14 +635,17 @@ public:
     HdSprim* CreateSprim(TfToken const& typeId,
                          SdfPath const& sprimId) override
     {
-        (void)typeId;
-        (void)sprimId;
+        if (typeId == HdPrimTypeTokens->camera) {
+            return new HdCamera(sprimId);
+        }
         return nullptr;
     }
 
     HdSprim* CreateFallbackSprim(TfToken const& typeId) override
     {
-        (void)typeId;
+        if (typeId == HdPrimTypeTokens->camera) {
+            return new HdCamera(SdfPath::EmptyPath());
+        }
         return nullptr;
     }
 
@@ -665,6 +682,32 @@ public:
     }
 
 private:
+    static void _ConfigureRepresentations()
+    {
+        static bool configured = false;
+        if (configured) {
+            return;
+        }
+        configured = true;
+
+        HdMeshReprDesc meshPoints(HdMeshGeomStylePoints);
+        HdMesh::ConfigureRepr(HdReprTokens->hull, meshPoints);
+        HdMesh::ConfigureRepr(HdReprTokens->smoothHull, meshPoints);
+        HdMesh::ConfigureRepr(HdReprTokens->points, meshPoints);
+        HdMesh::ConfigureRepr(HdReprTokens->refined, meshPoints);
+        HdMesh::ConfigureRepr(HdReprTokens->wire, meshPoints);
+
+        HdBasisCurves::ConfigureRepr(
+            HdReprTokens->wire,
+            HdBasisCurvesReprDesc(HdBasisCurvesGeomStylePoints));
+        HdBasisCurves::ConfigureRepr(
+            HdReprTokens->points,
+            HdBasisCurvesReprDesc(HdBasisCurvesGeomStylePoints));
+        HdPoints::ConfigureRepr(
+            HdReprTokens->points,
+            HdPointsReprDesc(HdPointsGeomStylePoints));
+    }
+
     HdResourceRegistrySharedPtr _resourceRegistry = std::make_shared<HdResourceRegistry>();
 };
 
