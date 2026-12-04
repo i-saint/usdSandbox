@@ -1,0 +1,22 @@
+﻿{
+    "Plugins": [
+        {
+            "Info": {
+                "Types": {
+                    "HdTransferRendererPlugin": {
+                        "bases": [
+                            "HdRendererPlugin"
+                        ],
+                        "displayName": "hdTransfer",
+                        "priority": 100
+                    }
+                }
+            },
+            "LibraryPath": "../hdTransfer.dll",
+            "Name": "HdTransfer",
+            "ResourcePath": ".",
+            "Root": ".",
+            "Type": "library"
+        }
+    ]
+}

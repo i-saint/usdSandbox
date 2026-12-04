@@ -3,6 +3,7 @@
     <Platform Name="x64" />
   </Configurations>
   <Project Path="src/setup/setup.vcxproj" Id="9b9e8926-2ba4-46f2-94f3-ebb3c2867a24" />
+  <Project Path="src/hdTransfer/hdTransfer.vcxproj" Id="c87a4a5c-7286-4f6a-9096-b424e9bf045a" />
   <Folder Name="/tests/">
     <Project Path="src/istGltf/testGltf.vcxproj" Id="cb452533-cb61-4a92-a329-21346aa6913b" />
     <Project Path="src/test/test.vcxproj" Id="0089ae0e-e430-4217-90be-61e3a55cd34d" />
