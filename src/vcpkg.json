@@ -12,6 +12,9 @@
       },
       {
         "name": "vulkan"
+      },
+      {
+        "name": "glew"
       }
     ]
 }
