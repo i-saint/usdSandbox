@@ -1810,12 +1810,22 @@ struct RaycastCandidate
     double enterT = 0.0;
 };
 
-struct CachedTriangleMesh
+enum class MeshTopologyKind : uint8_t
+{
+    General,
+    AllTriangles,
+    AllQuads,
+};
+
+// USD の VtArray (COW 共有参照) のみを保持し、三角形配列や SIMD パケットは事前確保しない。
+struct CachedMesh
 {
     VtArray<GfVec3f> points;
-    std::vector<int> triangleIndices;
-    std::vector<TrianglePacket8> packets;
+    VtIntArray faceVertexCounts;
+    VtIntArray faceVertexIndices;
+    std::vector<uint8_t> holeMask; // 穴がある Mesh のみ face 数分確保する
     GfRange3f localBounds;
+    MeshTopologyKind topology = MeshTopologyKind::General;
     bool isLeftHanded = false;
     bool valid = false;
 };
@@ -2028,25 +2038,74 @@ static bool IntersectRayRangeF(const GfVec3d& origin, const GfVec3d& direction, 
     return true;
 }
 
-static void BuildCachedTriangleMesh(const UsdGeomMesh& mesh, UsdTimeCode time, Triangulator& triangulator, CachedTriangleMesh& cached)
+template<typename EmitFn>
+static void ForEachSimpleTriangle(const int* faceIndices, int count, EmitFn&& emit)
 {
-    VtIntArray counts;
-    VtIntArray indices;
-    if (!mesh.GetPointsAttr().Get(&cached.points, time) ||
-        !mesh.GetFaceVertexCountsAttr().Get(&counts, time) ||
-        !mesh.GetFaceVertexIndicesAttr().Get(&indices, time) ||
-        cached.points.empty() || counts.empty() || indices.empty()) {
+    if (count == 3) {
+        emit(faceIndices[0], faceIndices[1], faceIndices[2]);
+        return;
+    }
+    if (count == 4) {
+        emit(faceIndices[0], faceIndices[1], faceIndices[2]);
+        emit(faceIndices[0], faceIndices[2], faceIndices[3]);
+        return;
+    }
+    if (count < 3) {
         return;
     }
 
+    // Triangulator::SimpleTriangulate と同一のジグザグ三角形分割
+    int nextVertex = 3;
+    int prevVertex = count - 1;
+    int lastVertex = 2;
+    int firstVertex = 0;
+    const int triangleCount = count - 2;
+    int emitted = 0;
+
+    emit(faceIndices[0], faceIndices[1], faceIndices[2]);
+    ++emitted;
+
+    while (nextVertex <= prevVertex && emitted < triangleCount) {
+        emit(faceIndices[lastVertex], faceIndices[nextVertex], faceIndices[firstVertex]);
+        ++emitted;
+        if (emitted >= triangleCount) {
+            break;
+        }
+        emit(faceIndices[firstVertex], faceIndices[nextVertex], faceIndices[prevVertex]);
+        ++emitted;
+
+        lastVertex = nextVertex;
+        firstVertex = prevVertex;
+        ++nextVertex;
+        --prevVertex;
+    }
+}
+
+static void BuildCachedMesh(const UsdGeomMesh& mesh, UsdTimeCode time, CachedMesh& cached)
+{
+    if (!mesh.GetPointsAttr().Get(&cached.points, time) ||
+        !mesh.GetFaceVertexCountsAttr().Get(&cached.faceVertexCounts, time) ||
+        !mesh.GetFaceVertexIndicesAttr().Get(&cached.faceVertexIndices, time) ||
+        cached.points.empty() || cached.faceVertexCounts.empty() || cached.faceVertexIndices.empty()) {
+        return;
+    }
+
+    const size_t faceCount = cached.faceVertexCounts.size();
     VtIntArray holes;
-    mesh.GetHoleIndicesAttr().Get(&holes, time);
-    std::unordered_set<int> holeSet;
-    if (!holes.empty()) {
-        holeSet.reserve(holes.size());
+    if (mesh.GetHoleIndicesAttr().Get(&holes, time) && !holes.empty()) {
+        bool hasValidHole = false;
         for (int face : holes) {
-            if (face >= 0 && static_cast<size_t>(face) < counts.size()) {
-                holeSet.insert(face);
+            if (face >= 0 && static_cast<size_t>(face) < faceCount) {
+                hasValidHole = true;
+                break;
+            }
+        }
+        if (hasValidHole) {
+            cached.holeMask.assign(faceCount, 0);
+            for (int face : holes) {
+                if (face >= 0 && static_cast<size_t>(face) < faceCount) {
+                    cached.holeMask[static_cast<size_t>(face)] = 1;
+                }
             }
         }
     }
@@ -2056,82 +2115,68 @@ static void BuildCachedTriangleMesh(const UsdGeomMesh& mesh, UsdTimeCode time, T
         cached.isLeftHanded = true;
     }
 
-    size_t estimatedTriangles = 0;
-    for (size_t face = 0; face < counts.size(); ++face) {
-        const int count = counts[face];
-        if (count >= 3 && !holeSet.contains(static_cast<int>(face))) {
-            estimatedTriangles += static_cast<size_t>(count - 2);
-        }
-    }
-    cached.triangleIndices.reserve(estimatedTriangles * 3);
+    const int* counts = cached.faceVertexCounts.cdata();
+    const int* indices = cached.faceVertexIndices.cdata();
+    const size_t indexCount = cached.faceVertexIndices.size();
+    const uint32_t pointCount = static_cast<uint32_t>(cached.points.size());
+    const bool hasHoles = !cached.holeMask.empty();
 
-    const int pointCount = static_cast<int>(cached.points.size());
+    bool allTris = !hasHoles;
+    bool allQuads = !hasHoles;
+    bool hasValidFace = false;
     size_t offset = 0;
-    for (size_t face = 0; face < counts.size(); ++face) {
+
+    for (size_t face = 0; face < faceCount; ++face) {
         const int count = counts[face];
-        if (count <= 0 || static_cast<size_t>(count) > indices.size() - offset) {
+        if (count <= 0 || static_cast<size_t>(count) > indexCount - offset) {
+            allTris = false;
+            allQuads = false;
             break;
         }
 
-        if (count >= 3 && !holeSet.contains(static_cast<int>(face))) {
-            const std::span<const int> faceIndices(indices.data() + offset, static_cast<size_t>(count));
+        if (count != 3) {
+            allTris = false;
+        }
+        if (count != 4) {
+            allQuads = false;
+        }
+
+        if (count >= 3 && (!hasHoles || !cached.holeMask[face])) {
             bool faceValid = true;
-            for (int idx : faceIndices) {
-                if (idx < 0 || idx >= pointCount) {
+            for (int k = 0; k < count; ++k) {
+                if (static_cast<uint32_t>(indices[offset + k]) >= pointCount) {
                     faceValid = false;
                     break;
                 }
             }
             if (faceValid) {
-                if (count == 3) {
-                    cached.triangleIndices.push_back(faceIndices[0]);
-                    cached.triangleIndices.push_back(faceIndices[1]);
-                    cached.triangleIndices.push_back(faceIndices[2]);
-                }
-                else if (triangulator.SimpleTriangulate(faceIndices)) {
-                    for (int localIdx : triangulator.GetResult()) {
-                        cached.triangleIndices.push_back(faceIndices[localIdx]);
-                    }
-                }
+                hasValidFace = true;
+            }
+            else {
+                allTris = false;
+                allQuads = false;
             }
         }
 
         offset += static_cast<size_t>(count);
     }
 
-    if (!cached.triangleIndices.empty()) {
-        cached.localBounds = FastBounds(cached.points);
-        cached.valid = !cached.localBounds.IsEmpty();
-        if (cached.valid) {
-            const size_t triCount = cached.triangleIndices.size() / 3;
-            const size_t packetCount = (triCount + 7) / 8;
-            cached.packets.assign(packetCount, TrianglePacket8{});
-            const GfVec3f* points = cached.points.cdata();
-            const int* triIndices = cached.triangleIndices.data();
-            for (size_t p = 0; p < packetCount; ++p) {
-                TrianglePacket8& pkt = cached.packets[p];
-                const size_t baseTri = p * 8;
-                const size_t laneCount = std::min<size_t>(8, triCount - baseTri);
-                for (size_t lane = 0; lane < laneCount; ++lane) {
-                    const size_t i = (baseTri + lane) * 3;
-                    const GfVec3f& v0 = points[triIndices[i]];
-                    const GfVec3f& v1 = points[triIndices[i + 1]];
-                    const GfVec3f& v2 = points[triIndices[i + 2]];
-                    const GfVec3f e1 = v1 - v0;
-                    const GfVec3f e2 = v2 - v0;
-                    pkt.v0x[lane] = v0[0];
-                    pkt.v0y[lane] = v0[1];
-                    pkt.v0z[lane] = v0[2];
-                    pkt.e1x[lane] = e1[0];
-                    pkt.e1y[lane] = e1[1];
-                    pkt.e1z[lane] = e1[2];
-                    pkt.e2x[lane] = e2[0];
-                    pkt.e2y[lane] = e2[1];
-                    pkt.e2z[lane] = e2[2];
-                }
-            }
-        }
+    if (!hasValidFace) {
+        return;
     }
+
+    if (allTris) {
+        cached.topology = MeshTopologyKind::AllTriangles;
+    }
+    else if (allQuads) {
+        cached.topology = MeshTopologyKind::AllQuads;
+    }
+    else {
+        cached.topology = MeshTopologyKind::General;
+    }
+
+    cached.localBounds = FastBounds(cached.points);
+    cached.valid = !cached.localBounds.IsEmpty();
 }
 
 struct TriangleHit
@@ -2142,16 +2187,20 @@ struct TriangleHit
 };
 
 // 参考用スカラー実装（元の交差判定）
-[[maybe_unused]] static TriangleHit IntersectMeshTrianglesRangeScalar(
-    const CachedTriangleMesh& mesh,
+[[maybe_unused]] static TriangleHit IntersectMeshFacesScalar(
+    const CachedMesh& mesh,
     const GfVec3f& localOrigin,
     const GfVec3f& localDir,
-    size_t triBegin,
-    size_t triEnd,
+    size_t faceBegin,
+    size_t faceEnd,
     double maxT)
 {
     const GfVec3f* points = mesh.points.cdata();
-    const int* triIndices = mesh.triangleIndices.data();
+    const int* counts = mesh.faceVertexCounts.cdata();
+    const int* indices = mesh.faceVertexIndices.cdata();
+    const size_t indexCount = mesh.faceVertexIndices.size();
+    const uint32_t pointCount = static_cast<uint32_t>(mesh.points.size());
+    const bool hasHoles = !mesh.holeMask.empty();
 
     constexpr float kDetEps = 1e-12f;
     constexpr float kBaryEps = 1e-6f;
@@ -2159,31 +2208,30 @@ struct TriangleHit
     TriangleHit result;
     result.t = maxT;
 
-    for (size_t tri = triBegin; tri < triEnd; ++tri) {
-        const size_t i = tri * 3;
-        const GfVec3f& v0 = points[triIndices[i]];
-        const GfVec3f& v1 = points[triIndices[i + 1]];
-        const GfVec3f& v2 = points[triIndices[i + 2]];
+    auto testTriangle = [&](int i0, int i1, int i2) {
+        const GfVec3f& v0 = points[i0];
+        const GfVec3f& v1 = points[i1];
+        const GfVec3f& v2 = points[i2];
 
         const GfVec3f e1 = v1 - v0;
         const GfVec3f e2 = v2 - v0;
         const GfVec3f pvec = GfCross(localDir, e2);
         const float triDet = GfDot(e1, pvec);
         if (std::abs(triDet) < kDetEps) {
-            continue;
+            return;
         }
 
         const float invDet = 1.0f / triDet;
         const GfVec3f tvec = localOrigin - v0;
         const float u = GfDot(tvec, pvec) * invDet;
         if (u < -kBaryEps || u > 1.0f + kBaryEps) {
-            continue;
+            return;
         }
 
         const GfVec3f qvec = GfCross(tvec, e1);
         const float v = GfDot(localDir, qvec) * invDet;
         if (v < -kBaryEps || u + v > 1.0f + kBaryEps) {
-            continue;
+            return;
         }
 
         const float t = GfDot(e2, qvec) * invDet;
@@ -2193,49 +2241,96 @@ struct TriangleHit
             result.localNormal = GfCross(e1, e2);
             result.hit = true;
         }
+    };
+
+    if (mesh.topology == MeshTopologyKind::AllTriangles) {
+        for (size_t f = faceBegin; f < faceEnd; ++f) {
+            const size_t off = f * 3;
+            testTriangle(indices[off], indices[off + 1], indices[off + 2]);
+        }
+        return result;
+    }
+
+    if (mesh.topology == MeshTopologyKind::AllQuads) {
+        for (size_t f = faceBegin; f < faceEnd; ++f) {
+            const size_t off = f * 4;
+            const int i0 = indices[off];
+            const int i1 = indices[off + 1];
+            const int i2 = indices[off + 2];
+            const int i3 = indices[off + 3];
+            testTriangle(i0, i1, i2);
+            testTriangle(i0, i2, i3);
+        }
+        return result;
+    }
+
+    size_t offset = 0;
+    for (size_t f = 0; f < faceBegin; ++f) {
+        const int c = counts[f];
+        if (c <= 0 || static_cast<size_t>(c) > indexCount - offset) {
+            return result;
+        }
+        offset += static_cast<size_t>(c);
+    }
+
+    for (size_t f = faceBegin; f < faceEnd; ++f) {
+        const int count = counts[f];
+        if (count <= 0 || static_cast<size_t>(count) > indexCount - offset) {
+            break;
+        }
+        if (count >= 3 && (!hasHoles || !mesh.holeMask[f])) {
+            const int* faceIdx = indices + offset;
+            bool faceValid = true;
+            for (int k = 0; k < count; ++k) {
+                if (static_cast<uint32_t>(faceIdx[k]) >= pointCount) {
+                    faceValid = false;
+                    break;
+                }
+            }
+            if (faceValid) {
+                ForEachSimpleTriangle(faceIdx, count, testTriangle);
+            }
+        }
+        offset += static_cast<size_t>(count);
     }
 
     return result;
 }
 
-// Requires AVX2. 8 三角形パケットに対して Möller-Trumbore 交差判定を行う。
-static TriangleHit IntersectMeshTrianglesPacketsAVX2(
-    const CachedTriangleMesh& mesh,
-    const GfVec3f& localOrigin,
-    const GfVec3f& localDir,
-    size_t pktBegin,
-    size_t pktEnd,
-    double maxT)
+// Requires AVX2. 8 三角形パケットに対する Möller-Trumbore 交差判定の状態。
+struct Avx2TriangleIntersector
 {
+    __m256 ox, oy, oz;
+    __m256 dx, dy, dz;
+    __m256 detEps, baryMin, baryMax, zero, absMask, signMask;
+    __m256 bestT;
+    double maxT;
     TriangleHit result;
-    result.t = maxT;
-    if (pktBegin >= pktEnd) {
-        return result;
+
+    Avx2TriangleIntersector(const GfVec3f& localOrigin, const GfVec3f& localDir, double maxTIn)
+        : ox(_mm256_set1_ps(localOrigin[0]))
+        , oy(_mm256_set1_ps(localOrigin[1]))
+        , oz(_mm256_set1_ps(localOrigin[2]))
+        , dx(_mm256_set1_ps(localDir[0]))
+        , dy(_mm256_set1_ps(localDir[1]))
+        , dz(_mm256_set1_ps(localDir[2]))
+        , detEps(_mm256_set1_ps(1e-12f))
+        , baryMin(_mm256_set1_ps(-1e-6f))
+        , baryMax(_mm256_set1_ps(1.0f + 1e-6f))
+        , zero(_mm256_setzero_ps())
+        , absMask(_mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF)))
+        , signMask(_mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(0x80000000u))))
+        , maxT(maxTIn)
+    {
+        result.t = maxTIn;
+        const float maxTFloat = std::isinf(maxTIn)
+            ? std::numeric_limits<float>::infinity()
+            : std::nextafter(static_cast<float>(maxTIn), std::numeric_limits<float>::infinity());
+        bestT = _mm256_set1_ps(maxTFloat);
     }
 
-    const __m256 ox = _mm256_set1_ps(localOrigin[0]);
-    const __m256 oy = _mm256_set1_ps(localOrigin[1]);
-    const __m256 oz = _mm256_set1_ps(localOrigin[2]);
-    const __m256 dx = _mm256_set1_ps(localDir[0]);
-    const __m256 dy = _mm256_set1_ps(localDir[1]);
-    const __m256 dz = _mm256_set1_ps(localDir[2]);
-
-    const __m256 detEps = _mm256_set1_ps(1e-12f);
-    const __m256 baryMin = _mm256_set1_ps(-1e-6f);
-    const __m256 baryMax = _mm256_set1_ps(1.0f + 1e-6f);
-    const __m256 zero = _mm256_setzero_ps();
-    const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
-    const __m256 signMask = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(0x80000000u)));
-
-    const float maxTFloat = std::isinf(maxT)
-        ? std::numeric_limits<float>::infinity()
-        : std::nextafter(static_cast<float>(maxT), std::numeric_limits<float>::infinity());
-    __m256 bestT = _mm256_set1_ps(maxTFloat);
-
-    const TrianglePacket8* packets = mesh.packets.data();
-    for (size_t p = pktBegin; p < pktEnd; ++p) {
-        const TrianglePacket8& pkt = packets[p];
-
+    inline void TestPacket(const TrianglePacket8& pkt)
+    {
         const __m256 e2x = _mm256_load_ps(pkt.e2x);
         const __m256 e2y = _mm256_load_ps(pkt.e2y);
         const __m256 e2z = _mm256_load_ps(pkt.e2z);
@@ -2256,7 +2351,7 @@ static TriangleHit IntersectMeshTrianglesPacketsAVX2(
         const __m256 absDet = _mm256_and_ps(det, absMask);
         __m256 mask = _mm256_cmp_ps(absDet, detEps, _CMP_GE_OQ);
         if (_mm256_movemask_ps(mask) == 0) {
-            continue;
+            return;
         }
 
         // tvec = localOrigin - v0
@@ -2276,7 +2371,7 @@ static TriangleHit IntersectMeshTrianglesPacketsAVX2(
         mask = _mm256_and_ps(mask, _mm256_cmp_ps(signedU, baryMinScaled, _CMP_GE_OQ));
         mask = _mm256_and_ps(mask, _mm256_cmp_ps(signedU, baryMaxScaled, _CMP_LE_OQ));
         if (_mm256_movemask_ps(mask) == 0) {
-            continue;
+            return;
         }
 
         // qvec = cross(tvec, e1)
@@ -2292,7 +2387,7 @@ static TriangleHit IntersectMeshTrianglesPacketsAVX2(
         mask = _mm256_and_ps(mask, _mm256_cmp_ps(signedV, baryMinScaled, _CMP_GE_OQ));
         mask = _mm256_and_ps(mask, _mm256_cmp_ps(_mm256_add_ps(signedU, signedV), baryMaxScaled, _CMP_LE_OQ));
         if (_mm256_movemask_ps(mask) == 0) {
-            continue;
+            return;
         }
 
         // u, v を通過したレーンがある場合のみ t = dot(e2, qvec) / det を計算する。
@@ -2323,9 +2418,168 @@ static TriangleHit IntersectMeshTrianglesPacketsAVX2(
             }
         }
     }
+};
+
+// Requires AVX2. VtArray から都度 8 三角形ずつパックして Möller-Trumbore 交差判定を行う。
+static TriangleHit IntersectMeshFacesAVX2(
+    const CachedMesh& mesh,
+    const GfVec3f& localOrigin,
+    const GfVec3f& localDir,
+    size_t faceBegin,
+    size_t faceEnd,
+    double maxT)
+{
+    if (faceBegin >= faceEnd) {
+        TriangleHit empty;
+        empty.t = maxT;
+        return empty;
+    }
+
+    Avx2TriangleIntersector intersector(localOrigin, localDir, maxT);
+    const GfVec3f* points = mesh.points.cdata();
+    const int* indices = mesh.faceVertexIndices.cdata();
+    TrianglePacket8 pkt;
+
+    if (mesh.topology == MeshTopologyKind::AllTriangles) {
+        size_t f = faceBegin;
+        for (; f + 8 <= faceEnd; f += 8) {
+            for (int lane = 0; lane < 8; ++lane) {
+                const size_t off = (f + lane) * 3;
+                const GfVec3f& v0 = points[indices[off]];
+                const GfVec3f e1 = points[indices[off + 1]] - v0;
+                const GfVec3f e2 = points[indices[off + 2]] - v0;
+                pkt.v0x[lane] = v0[0]; pkt.v0y[lane] = v0[1]; pkt.v0z[lane] = v0[2];
+                pkt.e1x[lane] = e1[0]; pkt.e1y[lane] = e1[1]; pkt.e1z[lane] = e1[2];
+                pkt.e2x[lane] = e2[0]; pkt.e2y[lane] = e2[1]; pkt.e2z[lane] = e2[2];
+            }
+            intersector.TestPacket(pkt);
+        }
+        if (f < faceEnd) {
+            pkt = TrianglePacket8{};
+            int lane = 0;
+            for (; f < faceEnd; ++f, ++lane) {
+                const size_t off = f * 3;
+                const GfVec3f& v0 = points[indices[off]];
+                const GfVec3f e1 = points[indices[off + 1]] - v0;
+                const GfVec3f e2 = points[indices[off + 2]] - v0;
+                pkt.v0x[lane] = v0[0]; pkt.v0y[lane] = v0[1]; pkt.v0z[lane] = v0[2];
+                pkt.e1x[lane] = e1[0]; pkt.e1y[lane] = e1[1]; pkt.e1z[lane] = e1[2];
+                pkt.e2x[lane] = e2[0]; pkt.e2y[lane] = e2[1]; pkt.e2z[lane] = e2[2];
+            }
+            intersector.TestPacket(pkt);
+        }
+        _mm256_zeroupper();
+        return intersector.result;
+    }
+
+    if (mesh.topology == MeshTopologyKind::AllQuads) {
+        // 4 quad = 8 三角形を 1 パケットとして処理する。
+        size_t f = faceBegin;
+        for (; f + 4 <= faceEnd; f += 4) {
+            for (int q = 0; q < 4; ++q) {
+                const size_t off = (f + q) * 4;
+                const GfVec3f& v0 = points[indices[off]];
+                const GfVec3f e01 = points[indices[off + 1]] - v0;
+                const GfVec3f e02 = points[indices[off + 2]] - v0;
+                const GfVec3f e03 = points[indices[off + 3]] - v0;
+                const int l0 = q * 2;
+                const int l1 = l0 + 1;
+                pkt.v0x[l0] = v0[0]; pkt.v0y[l0] = v0[1]; pkt.v0z[l0] = v0[2];
+                pkt.e1x[l0] = e01[0]; pkt.e1y[l0] = e01[1]; pkt.e1z[l0] = e01[2];
+                pkt.e2x[l0] = e02[0]; pkt.e2y[l0] = e02[1]; pkt.e2z[l0] = e02[2];
+                pkt.v0x[l1] = v0[0]; pkt.v0y[l1] = v0[1]; pkt.v0z[l1] = v0[2];
+                pkt.e1x[l1] = e02[0]; pkt.e1y[l1] = e02[1]; pkt.e1z[l1] = e02[2];
+                pkt.e2x[l1] = e03[0]; pkt.e2y[l1] = e03[1]; pkt.e2z[l1] = e03[2];
+            }
+            intersector.TestPacket(pkt);
+        }
+        if (f < faceEnd) {
+            pkt = TrianglePacket8{};
+            int lane = 0;
+            for (; f < faceEnd; ++f) {
+                const size_t off = f * 4;
+                const GfVec3f& v0 = points[indices[off]];
+                const GfVec3f e01 = points[indices[off + 1]] - v0;
+                const GfVec3f e02 = points[indices[off + 2]] - v0;
+                const GfVec3f e03 = points[indices[off + 3]] - v0;
+                pkt.v0x[lane] = v0[0]; pkt.v0y[lane] = v0[1]; pkt.v0z[lane] = v0[2];
+                pkt.e1x[lane] = e01[0]; pkt.e1y[lane] = e01[1]; pkt.e1z[lane] = e01[2];
+                pkt.e2x[lane] = e02[0]; pkt.e2y[lane] = e02[1]; pkt.e2z[lane] = e02[2];
+                ++lane;
+                pkt.v0x[lane] = v0[0]; pkt.v0y[lane] = v0[1]; pkt.v0z[lane] = v0[2];
+                pkt.e1x[lane] = e02[0]; pkt.e1y[lane] = e02[1]; pkt.e1z[lane] = e02[2];
+                pkt.e2x[lane] = e03[0]; pkt.e2y[lane] = e03[1]; pkt.e2z[lane] = e03[2];
+                ++lane;
+            }
+            intersector.TestPacket(pkt);
+        }
+        _mm256_zeroupper();
+        return intersector.result;
+    }
+
+    // 混在ポリゴン / 穴あり Mesh 向け汎用パス
+    const int* counts = mesh.faceVertexCounts.cdata();
+    const size_t indexCount = mesh.faceVertexIndices.size();
+    const uint32_t pointCount = static_cast<uint32_t>(mesh.points.size());
+    const bool hasHoles = !mesh.holeMask.empty();
+
+    size_t offset = 0;
+    for (size_t f = 0; f < faceBegin; ++f) {
+        const int c = counts[f];
+        if (c <= 0 || static_cast<size_t>(c) > indexCount - offset) {
+            _mm256_zeroupper();
+            return intersector.result;
+        }
+        offset += static_cast<size_t>(c);
+    }
+
+    int lane = 0;
+    auto pushTriangle = [&](int i0, int i1, int i2) {
+        const GfVec3f& v0 = points[i0];
+        const GfVec3f e1 = points[i1] - v0;
+        const GfVec3f e2 = points[i2] - v0;
+        pkt.v0x[lane] = v0[0]; pkt.v0y[lane] = v0[1]; pkt.v0z[lane] = v0[2];
+        pkt.e1x[lane] = e1[0]; pkt.e1y[lane] = e1[1]; pkt.e1z[lane] = e1[2];
+        pkt.e2x[lane] = e2[0]; pkt.e2y[lane] = e2[1]; pkt.e2z[lane] = e2[2];
+        ++lane;
+        if (lane == 8) {
+            intersector.TestPacket(pkt);
+            lane = 0;
+        }
+    };
+
+    for (size_t f = faceBegin; f < faceEnd; ++f) {
+        const int count = counts[f];
+        if (count <= 0 || static_cast<size_t>(count) > indexCount - offset) {
+            break;
+        }
+        if (count >= 3 && (!hasHoles || !mesh.holeMask[f])) {
+            const int* faceIdx = indices + offset;
+            bool faceValid = true;
+            for (int k = 0; k < count; ++k) {
+                if (static_cast<uint32_t>(faceIdx[k]) >= pointCount) {
+                    faceValid = false;
+                    break;
+                }
+            }
+            if (faceValid) {
+                ForEachSimpleTriangle(faceIdx, count, pushTriangle);
+            }
+        }
+        offset += static_cast<size_t>(count);
+    }
+
+    if (lane > 0) {
+        for (int l = lane; l < 8; ++l) {
+            pkt.v0x[l] = pkt.v0y[l] = pkt.v0z[l] = 0.0f;
+            pkt.e1x[l] = pkt.e1y[l] = pkt.e1z[l] = 0.0f;
+            pkt.e2x[l] = pkt.e2y[l] = pkt.e2z[l] = 0.0f;
+        }
+        intersector.TestPacket(pkt);
+    }
 
     _mm256_zeroupper();
-    return result;
+    return intersector.result;
 }
 
 // 参考用スカラー実装（元のワールド AABB ブロードフェーズ）
@@ -2520,13 +2774,12 @@ public:
             }
         }
 
-        // 各共有 Mesh の読み込み・SimpleTriangulate・ローカル AABB 計算を並列実行する。
+        // 各共有 Mesh の VtArray 参照取得・トポロジ検証・ローカル AABB 計算を並列実行する。
         const size_t meshCount = state.sourceMeshes.size();
         meshes.resize(meshCount);
         WorkParallelForN(meshCount, [&](size_t begin, size_t end) {
-            Triangulator triangulator;
             for (size_t i = begin; i < end; ++i) {
-                BuildCachedTriangleMesh(state.sourceMeshes[i], time, triangulator, meshes[i]);
+                BuildCachedMesh(state.sourceMeshes[i], time, meshes[i]);
             }
         }, 1);
 
@@ -2535,7 +2788,7 @@ public:
         WorkParallelForN(instanceCount, [&](size_t begin, size_t end) {
             for (size_t i = begin; i < end; ++i) {
                 MeshInstance& inst = instances[i];
-                const CachedTriangleMesh& mesh = meshes[inst.meshIndex];
+                const CachedMesh& mesh = meshes[inst.meshIndex];
                 if (!mesh.valid) {
                     continue;
                 }
@@ -2648,23 +2901,26 @@ public:
         if (candidates.size() == 1) {
             const size_t instIdx = candidates[0].instanceArrayIndex;
             const MeshInstance& inst = instances[instIdx];
-            const CachedTriangleMesh& mesh = meshes[inst.meshIndex];
+            const CachedMesh& mesh = meshes[inst.meshIndex];
             const GfVec3d localOriginD = inst.worldToLocal.Transform(rayOrigin);
             const GfVec3d localDirD = inst.worldToLocal.TransformDir(rayDir);
             if (IntersectRayRangeF(localOriginD, localDirD, mesh.localBounds, infT)) {
                 const GfVec3f localOrigin(localOriginD);
                 const GfVec3f localDir(localDirD);
-                const size_t packetCount = mesh.packets.size();
-                constexpr size_t kParallelPacketThreshold = 1024; // 8192 triangles
+                const size_t faceCount = mesh.faceVertexCounts.size();
+                const bool canParallelFaces =
+                    (mesh.topology == MeshTopologyKind::AllTriangles && faceCount >= 8192) ||
+                    (mesh.topology == MeshTopologyKind::AllQuads && faceCount >= 4096);
                 TriangleHit triHit;
-                if (packetCount >= kParallelPacketThreshold) {
+                if (canParallelFaces) {
+                    const size_t grainSize = (mesh.topology == MeshTopologyKind::AllQuads) ? 1024 : 2048;
                     std::atomic<double> sharedBestT(infT);
                     triHit = WorkParallelReduceN(
                         TriangleHit{},
-                        packetCount,
+                        faceCount,
                         [&](size_t begin, size_t end, const TriangleHit& init) {
                             const double limit = std::min(init.t, sharedBestT.load(std::memory_order_relaxed));
-                            TriangleHit local = IntersectMeshTrianglesPacketsAVX2(mesh, localOrigin, localDir, begin, end, limit);
+                            TriangleHit local = IntersectMeshFacesAVX2(mesh, localOrigin, localDir, begin, end, limit);
                             if (local.hit) {
                                 double prev = sharedBestT.load(std::memory_order_relaxed);
                                 while (local.t < prev && !sharedBestT.compare_exchange_weak(prev, local.t, std::memory_order_relaxed)) {
@@ -2677,10 +2933,10 @@ public:
                             if (!b.hit) return a;
                             return a.t <= b.t ? a : b;
                         },
-                        256);
+                        grainSize);
                 }
                 else {
-                    triHit = IntersectMeshTrianglesPacketsAVX2(mesh, localOrigin, localDir, 0, packetCount, infT);
+                    triHit = IntersectMeshFacesAVX2(mesh, localOrigin, localDir, 0, faceCount, infT);
                 }
                 if (triHit.hit) {
                     best.hit = true;
@@ -2708,7 +2964,7 @@ public:
                         }
 
                         const MeshInstance& inst = instances[cand.instanceArrayIndex];
-                        const CachedTriangleMesh& mesh = meshes[inst.meshIndex];
+                        const CachedMesh& mesh = meshes[inst.meshIndex];
                         const GfVec3d localOriginD = inst.worldToLocal.Transform(rayOrigin);
                         const GfVec3d localDirD = inst.worldToLocal.TransformDir(rayDir);
                         if (!IntersectRayRangeF(localOriginD, localDirD, mesh.localBounds, currentLimit)) {
@@ -2717,8 +2973,8 @@ public:
 
                         const GfVec3f localOrigin(localOriginD);
                         const GfVec3f localDir(localDirD);
-                        const TriangleHit triHit = IntersectMeshTrianglesPacketsAVX2(
-                            mesh, localOrigin, localDir, 0, mesh.packets.size(), currentLimit);
+                        const TriangleHit triHit = IntersectMeshFacesAVX2(
+                            mesh, localOrigin, localDir, 0, mesh.faceVertexCounts.size(), currentLimit);
                         if (triHit.hit) {
                             InstanceHit candidateHit;
                             candidateHit.hit = true;
@@ -2746,7 +3002,7 @@ public:
         }
 
         const MeshInstance& hitInst = instances[best.instanceArrayIndex];
-        const CachedTriangleMesh& hitMesh = meshes[hitInst.meshIndex];
+        const CachedMesh& hitMesh = meshes[hitInst.meshIndex];
         GfVec3d localNormal = GfVec3d(best.localNormal);
         if (hitMesh.isLeftHanded) {
             localNormal = -localNormal;
@@ -2922,7 +3178,7 @@ private:
         std::unordered_map<SdfPath, std::unique_ptr<CachedPrototype>, SdfPath::Hash> prototypeCache;
     };
 
-    std::vector<CachedTriangleMesh> meshes;
+    std::vector<CachedMesh> meshes;
     std::vector<MeshInstance> instances;
     std::vector<BoundsPacket4> worldBoundsPackets;
     std::vector<uint8_t> ignoredMask;

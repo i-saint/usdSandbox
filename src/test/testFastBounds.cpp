@@ -1119,6 +1119,99 @@ static bool TestRaycastMesh()
             if (ctx->Raycast(GfRay(GfVec3d(-10.0, 0.0, 50.0), GfVec3d(0, 0, -1)), missHit))
                 return fail("expected miss outside 4-wide AABB tail instances");
         }
+
+        // AllQuads fast-path tail sizes (1..9 quads -> 2..18 tris)
+        for (int quadCount : { 1, 2, 3, 4, 5, 7, 9 }) {
+            UsdStageRefPtr stage = UsdStage::CreateInMemory();
+            VtArray<GfVec3f> pts;
+            VtIntArray counts(quadCount, 4);
+            VtIntArray indices;
+            for (int q = 0; q < quadCount; ++q) {
+                const float x0 = static_cast<float>(q) * 3.0f;
+                const int base = static_cast<int>(pts.size());
+                pts.push_back(GfVec3f(x0, -0.5f, static_cast<float>(q)));
+                pts.push_back(GfVec3f(x0 + 1.0f, -0.5f, static_cast<float>(q)));
+                pts.push_back(GfVec3f(x0 + 1.0f, 0.5f, static_cast<float>(q)));
+                pts.push_back(GfVec3f(x0, 0.5f, static_cast<float>(q)));
+                indices.push_back(base);
+                indices.push_back(base + 1);
+                indices.push_back(base + 2);
+                indices.push_back(base + 3);
+            }
+            UsdGeomMesh mesh = UsdGeomMesh::Define(stage, SdfPath("/World/QuadStrip"));
+            mesh.CreatePointsAttr().Set(pts);
+            mesh.CreateFaceVertexCountsAttr().Set(counts);
+            mesh.CreateFaceVertexIndicesAttr().Set(indices);
+
+            IRaycastContextPtr ctx = CreateRaycastContext(*stage);
+            for (int q = 0; q < quadCount; ++q) {
+                const double x = static_cast<double>(q) * 3.0 + 0.5;
+                RaycastHit hit;
+                if (!ctx->Raycast(GfRay(GfVec3d(x, 0.0, 50.0), GfVec3d(0, 0, -1)), hit))
+                    return fail("AllQuads tail should hit");
+                if (!NearVec3f(hit.position, GfVec3f(static_cast<float>(x), 0.0f, static_cast<float>(q))))
+                    return fail("AllQuads tail position mismatch");
+            }
+        }
+
+        // General mixed-topology path (tri + quad + hexagon + hole + out-of-range face, > 8 triangles)
+        {
+            UsdStageRefPtr stage = UsdStage::CreateInMemory();
+            VtArray<GfVec3f> pts;
+            VtIntArray counts;
+            VtIntArray indices;
+            // Face 0: triangle at x = 0, z = 1
+            pts.push_back(GfVec3f(-0.5f, -0.5f, 1.0f));
+            pts.push_back(GfVec3f(0.5f, -0.5f, 1.0f));
+            pts.push_back(GfVec3f(0.0f, 0.5f, 1.0f));
+            counts.push_back(3);
+            indices.push_back(0); indices.push_back(1); indices.push_back(2);
+            // Face 1: quad (marked as hole) at x = 4, z = 2
+            int b1 = static_cast<int>(pts.size());
+            pts.push_back(GfVec3f(3.5f, -0.5f, 2.0f));
+            pts.push_back(GfVec3f(4.5f, -0.5f, 2.0f));
+            pts.push_back(GfVec3f(4.5f, 0.5f, 2.0f));
+            pts.push_back(GfVec3f(3.5f, 0.5f, 2.0f));
+            counts.push_back(4);
+            indices.push_back(b1); indices.push_back(b1 + 1); indices.push_back(b1 + 2); indices.push_back(b1 + 3);
+            // Face 2 & 3: two hexagons (4 tris each -> total 9 valid tris > 8 packet boundary)
+            for (int h = 0; h < 2; ++h) {
+                const float cx = 8.0f + h * 4.0f;
+                const float z = 3.0f + h;
+                const int base = static_cast<int>(pts.size());
+                for (int k = 0; k < 6; ++k) {
+                    const float ang = static_cast<float>(k) * (3.14159265f * 2.0f / 6.0f);
+                    pts.push_back(GfVec3f(cx + std::cos(ang), std::sin(ang), z));
+                    indices.push_back(base + k);
+                }
+                counts.push_back(6);
+            }
+            // Face 4: invalid out-of-range index face (must be skipped safely)
+            counts.push_back(3);
+            indices.push_back(0); indices.push_back(9999); indices.push_back(2);
+
+            UsdGeomMesh mesh = UsdGeomMesh::Define(stage, SdfPath("/World/Mixed"));
+            mesh.CreatePointsAttr().Set(pts);
+            mesh.CreateFaceVertexCountsAttr().Set(counts);
+            mesh.CreateFaceVertexIndicesAttr().Set(indices);
+            mesh.CreateHoleIndicesAttr().Set(VtIntArray{ 1 });
+
+            IRaycastContextPtr ctx = CreateRaycastContext(*stage);
+            RaycastHit hit;
+            if (!ctx->Raycast(GfRay(GfVec3d(0.0, 0.0, 20.0), GfVec3d(0, 0, -1)), hit) ||
+                !NearVec3f(hit.position, GfVec3f(0.0f, 0.0f, 1.0f)))
+                return fail("General path triangle face failed");
+            if (ctx->Raycast(GfRay(GfVec3d(4.0, 0.0, 20.0), GfVec3d(0, 0, -1)), hit))
+                return fail("General path hole face should not hit");
+            if (!ctx->Raycast(GfRay(GfVec3d(8.0, 0.0, 20.0), GfVec3d(0, 0, -1)), hit) ||
+                !NearVec3f(hit.position, GfVec3f(8.0f, 0.0f, 3.0f)) ||
+                !NearVec3f(hit.normal, GfVec3f(0.0f, 0.0f, 1.0f)))
+                return fail("General path hexagon 0 failed");
+            if (!ctx->Raycast(GfRay(GfVec3d(12.0, 0.0, 20.0), GfVec3d(0, 0, -1)), hit) ||
+                !NearVec3f(hit.position, GfVec3f(12.0f, 0.0f, 4.0f)) ||
+                !NearVec3f(hit.normal, GfVec3f(0.0f, 0.0f, 1.0f)))
+                return fail("General path hexagon 1 failed");
+        }
     }
 
     return true;
