@@ -3,6 +3,8 @@
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/matrix4f.h>
 #include <pxr/base/gf/range3f.h>
+#include <pxr/base/gf/ray.h>
+#include <pxr/usd/usd/stage.h>
 #include <pxr/usd/usdGeom/mesh.h>
 
 #include <cstdint>
@@ -173,3 +175,18 @@ bool DetriangulateMesh(const MeshData& src, MeshData& dst);
 // 頂点あたりの joint 数を変更する。
 // 減らす場合は影響度の小さいものを切り捨てて正規化し、増やす場合は 0 で埋める。
 bool SetJointsPerVertex(MeshData& dst, int n);
+
+struct RaycastHit
+{
+    GfVec3f position{ 0.0f, 0.0f, 0.0f };
+    GfVec3f normal{ 0.0f, 0.0f, 0.0f };
+    float distance = 0.0f;
+    SdfPath primPath;
+    SdfPath instancerPath;
+    int instanceIndex = -1;
+};
+
+// Stage 上の Mesh (PointInstancer 内および instanceable な Mesh を含む) に対してレイキャストを行う。
+// 交差した場合は最も近い交点の情報を dst に格納して true を返す。
+// dst.distance は ray.GetPoint(dst.distance) == dst.position となるパラメトリック距離。
+bool RaycastMesh(const UsdStage& stage, const GfRay& ray, RaycastHit& dst, UsdTimeCode time = UsdTimeCode::Default());

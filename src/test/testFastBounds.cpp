@@ -1,7 +1,14 @@
 ﻿#include "../istTerrain/pch.h"
 #include "../istTerrain/meshUtils.h"
 
+#include <pxr/base/gf/rotation.h>
 #include <pxr/base/tf/errorMark.h>
+#include <pxr/usd/usdGeom/cube.h>
+#include <pxr/usd/usdGeom/pointInstancer.h>
+#include <pxr/usd/usdGeom/scope.h>
+#include <pxr/usd/usdGeom/sphere.h>
+#include <pxr/usd/usdGeom/xform.h>
+#include <pxr/usd/usdGeom/xformCommonAPI.h>
 
 #include <chrono>
 #include <cmath>
@@ -532,10 +539,343 @@ static bool TestPageBoundary()
     return ok;
 }
 
+static bool NearVec3f(const GfVec3f& a, const GfVec3f& b, float eps = 1e-4f)
+{
+    return (a - b).GetLength() <= eps;
+}
+
+static UsdGeomMesh DefineQuadMesh(const UsdStageRefPtr& stage, const SdfPath& path, float halfSize = 1.0f)
+{
+    UsdGeomMesh mesh = UsdGeomMesh::Define(stage, path);
+    mesh.CreatePointsAttr().Set(VtArray<GfVec3f>{
+        { -halfSize, -halfSize, 0.0f },
+        {  halfSize, -halfSize, 0.0f },
+        {  halfSize,  halfSize, 0.0f },
+        { -halfSize,  halfSize, 0.0f },
+    });
+    mesh.CreateFaceVertexCountsAttr().Set(VtIntArray{ 4 });
+    mesh.CreateFaceVertexIndicesAttr().Set(VtIntArray{ 0, 1, 2, 3 });
+    return mesh;
+}
+
+static bool TestRaycastMesh()
+{
+    auto fail = [](const char* msg) {
+        std::cerr << "TestRaycastMesh failed: " << msg << "\n";
+        return false;
+    };
+
+    // 1. Empty stage & invalid rays
+    {
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+        RaycastHit hit;
+        if (RaycastMesh(*stage, GfRay(GfVec3d(0, 0, 5), GfVec3d(0, 0, -1)), hit))
+            return fail("empty stage should not hit");
+        if (RaycastMesh(*stage, GfRay(GfVec3d(0, 0, 5), GfVec3d(0, 0, 0)), hit))
+            return fail("zero direction ray should not hit");
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        if (RaycastMesh(*stage, GfRay(GfVec3d(nan, 0, 5), GfVec3d(0, 0, -1)), hit))
+            return fail("NaN ray should not hit");
+    }
+
+    // 2. Basic quad / polygon (SimpleTriangulate), closest hit, non-Mesh ignored, holes, visibility, inactive, leftHanded
+    {
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+
+        // Non-Mesh primitives placed closer than the meshes must be ignored.
+        UsdGeomSphere sphere = UsdGeomSphere::Define(stage, SdfPath("/World/BlockingSphere"));
+        UsdGeomXformCommonAPI(sphere).SetTranslate(GfVec3d(0, 0, 4));
+        UsdGeomCube cube = UsdGeomCube::Define(stage, SdfPath("/World/BlockingCube"));
+        UsdGeomXformCommonAPI(cube).SetTranslate(GfVec3d(0, 0, 3));
+
+        // Back quad at z = 0 (pentagon to exercise SimpleTriangulate on >4-gon)
+        UsdGeomMesh backMesh = UsdGeomMesh::Define(stage, SdfPath("/World/BackPentagon"));
+        backMesh.CreatePointsAttr().Set(VtArray<GfVec3f>{
+            { -2.0f, -2.0f, 0.0f },
+            {  2.0f, -2.0f, 0.0f },
+            {  2.5f,  0.0f, 0.0f },
+            {  2.0f,  2.0f, 0.0f },
+            { -2.0f,  2.0f, 0.0f },
+        });
+        backMesh.CreateFaceVertexCountsAttr().Set(VtIntArray{ 5 });
+        backMesh.CreateFaceVertexIndicesAttr().Set(VtIntArray{ 0, 1, 2, 3, 4 });
+
+        // Closer quad at z = 2
+        UsdGeomMesh frontMesh = DefineQuadMesh(stage, SdfPath("/World/FrontQuad"), 1.0f);
+        UsdGeomXformCommonAPI(frontMesh).SetTranslate(GfVec3d(0, 0, 2));
+
+        // Hole quad at z = 2.5 covering origin (face 0 is a hole, must pass through)
+        UsdGeomMesh holeMesh = DefineQuadMesh(stage, SdfPath("/World/HoleQuad"), 1.0f);
+        UsdGeomXformCommonAPI(holeMesh).SetTranslate(GfVec3d(0, 0, 2.5));
+        holeMesh.CreateHoleIndicesAttr().Set(VtIntArray{ 0 });
+
+        // Invisible quad at z = 2.8 (must be ignored)
+        UsdGeomMesh invisMesh = DefineQuadMesh(stage, SdfPath("/World/InvisQuad"), 1.0f);
+        UsdGeomXformCommonAPI(invisMesh).SetTranslate(GfVec3d(0, 0, 2.8));
+        invisMesh.CreateVisibilityAttr().Set(UsdGeomTokens->invisible);
+
+        // Inactive quad at z = 2.9 (must be ignored)
+        UsdGeomMesh inactiveMesh = DefineQuadMesh(stage, SdfPath("/World/InactiveQuad"), 1.0f);
+        UsdGeomXformCommonAPI(inactiveMesh).SetTranslate(GfVec3d(0, 0, 2.9));
+        inactiveMesh.GetPrim().SetActive(false);
+
+        // Degenerate zero-scale mesh (must not crash or hit)
+        UsdGeomMesh zeroScale = DefineQuadMesh(stage, SdfPath("/World/ZeroScale"), 1.0f);
+        UsdGeomXformCommonAPI(zeroScale).SetScale(GfVec3f(0.0f, 0.0f, 0.0f));
+
+        // Hit front quad at (0.25, -0.25, 2)
+        RaycastHit hit;
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(0.25, -0.25, 10.0), GfVec3d(0, 0, -1)), hit))
+            return fail("expected hit on FrontQuad");
+        if (hit.primPath != SdfPath("/World/FrontQuad"))
+            return fail("expected primPath /World/FrontQuad");
+        if (!NearVec3f(hit.position, GfVec3f(0.25f, -0.25f, 2.0f)))
+            return fail("wrong hit position on FrontQuad");
+        if (!NearVec3f(hit.normal, GfVec3f(0.0f, 0.0f, 1.0f)))
+            return fail("wrong hit normal on FrontQuad");
+        if (std::abs(hit.distance - 8.0f) > 1e-4f || !hit.instancerPath.IsEmpty() || hit.instanceIndex != -1)
+            return fail("wrong hit distance or instancer info on FrontQuad");
+
+        // Hit back pentagon outside front quad bounds at (1.5, 0.0, 0)
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(1.5, 0.0, 10.0), GfVec3d(0, 0, -2.0)), hit))
+            return fail("expected hit on BackPentagon with non-unit ray dir");
+        if (hit.primPath != SdfPath("/World/BackPentagon"))
+            return fail("expected primPath /World/BackPentagon");
+        if (!NearVec3f(hit.position, GfVec3f(1.5f, 0.0f, 0.0f)) || std::abs(hit.distance - 5.0f) > 1e-4f)
+            return fail("wrong parametric distance or position for non-unit ray");
+
+        // Ray behind all meshes must miss
+        if (RaycastMesh(*stage, GfRay(GfVec3d(0, 0, -1), GfVec3d(0, 0, -1)), hit))
+            return fail("ray pointing away should not hit");
+
+        // Left-handed orientation flips normal
+        frontMesh.CreateOrientationAttr().Set(UsdGeomTokens->leftHanded);
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(0, 0, 10), GfVec3d(0, 0, -1)), hit))
+            return fail("expected hit on leftHanded FrontQuad");
+        if (!NearVec3f(hit.normal, GfVec3f(0.0f, 0.0f, -1.0f)))
+            return fail("wrong normal on leftHanded mesh");
+    }
+
+    // 3. Non-uniform scale and negative scale (mirror) normal transform
+    {
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+        // Diagonal triangle with local normal (1, 0, 1) / sqrt(2)
+        UsdGeomMesh sloped = UsdGeomMesh::Define(stage, SdfPath("/World/Sloped"));
+        sloped.CreatePointsAttr().Set(VtArray<GfVec3f>{
+            { 0.0f, -1.0f, 1.0f },
+            { 1.0f, -1.0f, 0.0f },
+            { 0.0f,  1.0f, 1.0f },
+            { 1.0f,  1.0f, 0.0f },
+        });
+        sloped.CreateFaceVertexCountsAttr().Set(VtIntArray{ 4 });
+        sloped.CreateFaceVertexIndicesAttr().Set(VtIntArray{ 0, 1, 3, 2 });
+        // Scale X by 2 -> plane becomes x/2 + z = 1 -> normal proportional to (0.5, 0, 1)
+        UsdGeomXformCommonAPI(sloped).SetScale(GfVec3f(2.0f, 1.0f, 1.0f));
+
+        RaycastHit hit;
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(1.0, 0.0, 5.0), GfVec3d(0, 0, -1)), hit))
+            return fail("expected hit on non-uniformly scaled mesh");
+        const GfVec3f expectedNormal = GfVec3f(0.5f, 0.0f, 1.0f).GetNormalized();
+        if (!NearVec3f(hit.position, GfVec3f(1.0f, 0.0f, 0.5f)) || !NearVec3f(hit.normal, expectedNormal))
+            return fail("wrong position or normal under non-uniform scale");
+
+        // Negative Z scale flips +Z normal to -Z
+        UsdGeomMesh mirrored = DefineQuadMesh(stage, SdfPath("/World/Mirrored"), 1.0f);
+        UsdGeomXformCommonAPI(mirrored).SetTranslate(GfVec3d(10.0, 0.0, 0.0));
+        UsdGeomXformCommonAPI(mirrored).SetScale(GfVec3f(1.0f, 1.0f, -1.0f));
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(10.0, 0.0, 5.0), GfVec3d(0, 0, -1)), hit))
+            return fail("expected hit on mirrored mesh");
+        if (!NearVec3f(hit.normal, GfVec3f(0.0f, 0.0f, -1.0f)))
+            return fail("wrong normal under negative Z scale");
+    }
+
+    // 4. Native instancing (instanceable = true on parent Xform and directly on Mesh)
+    {
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+        UsdPrim assetRoot = stage->CreateClassPrim(SdfPath("/_Asset"));
+        UsdGeomXform assetXform = UsdGeomXform::Define(stage, SdfPath("/_Asset/Group"));
+        DefineQuadMesh(stage, SdfPath("/_Asset/Group/LeafMesh"), 1.0f);
+
+        // Two instanceable Xform instances referencing /_Asset/Group
+        UsdGeomXform instA = UsdGeomXform::Define(stage, SdfPath("/World/InstA"));
+        instA.GetPrim().GetReferences().AddInternalReference(SdfPath("/_Asset/Group"));
+        instA.GetPrim().SetInstanceable(true);
+        UsdGeomXformCommonAPI(instA).SetTranslate(GfVec3d(10.0, 0.0, 0.0));
+
+        UsdGeomXform instB = UsdGeomXform::Define(stage, SdfPath("/World/InstB"));
+        instB.GetPrim().GetReferences().AddInternalReference(SdfPath("/_Asset/Group"));
+        instB.GetPrim().SetInstanceable(true);
+        UsdGeomXformCommonAPI(instB).SetTranslate(GfVec3d(20.0, 0.0, 3.0));
+        UsdGeomXformCommonAPI(instB).SetRotate(GfVec3f(180.0f, 0.0f, 0.0f));
+
+        // Invisible instanceable parent must be skipped
+        UsdGeomXform instHidden = UsdGeomXform::Define(stage, SdfPath("/World/InstHidden"));
+        instHidden.GetPrim().GetReferences().AddInternalReference(SdfPath("/_Asset/Group"));
+        instHidden.GetPrim().SetInstanceable(true);
+        UsdGeomXformCommonAPI(instHidden).SetTranslate(GfVec3d(10.0, 0.0, 5.0));
+        instHidden.CreateVisibilityAttr().Set(UsdGeomTokens->invisible);
+
+        // Directly instanceable Mesh prim
+        UsdGeomMesh directInst = UsdGeomMesh::Define(stage, SdfPath("/World/DirectInstMesh"));
+        directInst.GetPrim().GetReferences().AddInternalReference(SdfPath("/_Asset/Group/LeafMesh"));
+        directInst.GetPrim().SetInstanceable(true);
+        UsdGeomXformCommonAPI(directInst).SetTranslate(GfVec3d(30.0, 0.0, 1.0));
+
+        RaycastHit hit;
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(10.0, 0.0, 10.0), GfVec3d(0, 0, -1)), hit))
+            return fail("expected hit on InstA");
+        if (hit.primPath != SdfPath("/World/InstA/LeafMesh") || !NearVec3f(hit.position, GfVec3f(10.0f, 0.0f, 0.0f)) ||
+            !NearVec3f(hit.normal, GfVec3f(0.0f, 0.0f, 1.0f)))
+            return fail("wrong hit on InstA");
+
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(20.0, 0.0, 10.0), GfVec3d(0, 0, -1)), hit))
+            return fail("expected hit on InstB");
+        if (hit.primPath != SdfPath("/World/InstB/LeafMesh") || !NearVec3f(hit.position, GfVec3f(20.0f, 0.0f, 3.0f)) ||
+            !NearVec3f(hit.normal, GfVec3f(0.0f, 0.0f, -1.0f)))
+            return fail("wrong hit on rotated InstB");
+
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(30.0, 0.0, 10.0), GfVec3d(0, 0, -1)), hit))
+            return fail("expected hit on DirectInstMesh");
+        if (hit.primPath != SdfPath("/World/DirectInstMesh") || !NearVec3f(hit.position, GfVec3f(30.0f, 0.0f, 1.0f)))
+            return fail("wrong hit on DirectInstMesh");
+    }
+
+    // 5. PointInstancer (child prototypes, external hidden prototypes, proto root xform, mask, nested PointInstancer, instanceable inside prototype)
+    {
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+
+        // Reusable class mesh for testing instanceable prim inside a PointInstancer prototype
+        stage->CreateClassPrim(SdfPath("/_Shared"));
+        UsdGeomXform sharedGroup = UsdGeomXform::Define(stage, SdfPath("/_Shared/Tile"));
+        DefineQuadMesh(stage, SdfPath("/_Shared/Tile/Quad"), 1.0f);
+
+        // External hidden prototype container (invisible group, prototype itself inherits)
+        UsdGeomScope hiddenProtos = UsdGeomScope::Define(stage, SdfPath("/HiddenProtos"));
+        hiddenProtos.CreateVisibilityAttr().Set(UsdGeomTokens->invisible);
+        UsdGeomMesh extProto = DefineQuadMesh(stage, SdfPath("/HiddenProtos/ExtQuad"), 1.0f);
+
+        UsdGeomPointInstancer instancer = UsdGeomPointInstancer::Define(stage, SdfPath("/World/Instancer"));
+        UsdGeomXformCommonAPI(instancer).SetTranslate(GfVec3d(100.0, 0.0, 0.0));
+
+        // Prototype 0: child Xform with proto root transform (0,0,1) + child Mesh transform (0,0,2) -> local z = 3
+        UsdGeomXform proto0 = UsdGeomXform::Define(stage, SdfPath("/World/Instancer/Protos/Proto0"));
+        UsdGeomXformCommonAPI(proto0).SetTranslate(GfVec3d(0.0, 0.0, 1.0));
+        UsdGeomMesh proto0Mesh = DefineQuadMesh(stage, SdfPath("/World/Instancer/Protos/Proto0/ChildMesh"), 1.0f);
+        UsdGeomXformCommonAPI(proto0Mesh).SetTranslate(GfVec3d(0.0, 0.0, 2.0));
+
+        // Prototype 1: external hidden prototype
+        // Prototype 2: prototype containing an instanceable child
+        UsdGeomXform proto2 = UsdGeomXform::Define(stage, SdfPath("/World/Instancer/Protos/Proto2"));
+        UsdGeomXform proto2Inst = UsdGeomXform::Define(stage, SdfPath("/World/Instancer/Protos/Proto2/InstChild"));
+        proto2Inst.GetPrim().GetReferences().AddInternalReference(SdfPath("/_Shared/Tile"));
+        proto2Inst.GetPrim().SetInstanceable(true);
+
+        instancer.CreatePrototypesRel().SetTargets(SdfPathVector{
+            SdfPath("/World/Instancer/Protos/Proto0"),
+            SdfPath("/HiddenProtos/ExtQuad"),
+            SdfPath("/World/Instancer/Protos/Proto2"),
+        });
+        instancer.CreateProtoIndicesAttr().Set(VtIntArray{ 0, 1, 0, 2 });
+        instancer.CreatePositionsAttr().Set(VtArray<GfVec3f>{
+            {  0.0f, 0.0f, 0.0f },  // idx 0 -> world (100, 0, 3)
+            { 10.0f, 0.0f, 0.0f },  // idx 1 -> world (110, 0, 0), ExtQuad
+            { 20.0f, 0.0f, 0.0f },  // idx 2 -> masked invisible
+            { 30.0f, 0.0f, 0.0f },  // idx 3 -> world (130, 0, 0), instanceable child
+        });
+        instancer.CreateOrientationsAttr().Set(VtArray<GfQuath>{
+            GfQuath::GetIdentity(),
+            GfQuath(GfRotation(GfVec3d(1, 0, 0), 180.0).GetQuat()),
+            GfQuath::GetIdentity(),
+            GfQuath::GetIdentity(),
+        });
+        instancer.CreateInvisibleIdsAttr().Set(VtArray<int64_t>{ 2 });
+
+        RaycastHit hit;
+        // Origin of external hidden prototype must NOT hit directly
+        if (RaycastMesh(*stage, GfRay(GfVec3d(0.0, 0.0, 10.0), GfVec3d(0, 0, -1)), hit))
+            return fail("hidden external prototype should not be hit directly");
+
+        // Instance 0: proto0 root (z+1) + child (z+2) + instancer (x+100) -> (100, 0, 3)
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(100.0, 0.0, 10.0), GfVec3d(0, 0, -1)), hit))
+            return fail("expected hit on PointInstancer instance 0");
+        if (hit.primPath != SdfPath("/World/Instancer/Protos/Proto0/ChildMesh") ||
+            hit.instancerPath != SdfPath("/World/Instancer") || hit.instanceIndex != 0 ||
+            !NearVec3f(hit.position, GfVec3f(100.0f, 0.0f, 3.0f)) ||
+            !NearVec3f(hit.normal, GfVec3f(0.0f, 0.0f, 1.0f)))
+            return fail("wrong hit on PointInstancer instance 0");
+
+        // Instance 1: external hidden prototype rotated 180 deg around X -> normal (0, 0, -1)
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(110.0, 0.0, 10.0), GfVec3d(0, 0, -1)), hit))
+            return fail("expected hit on PointInstancer instance 1 (external prototype)");
+        if (hit.primPath != SdfPath("/HiddenProtos/ExtQuad") ||
+            hit.instancerPath != SdfPath("/World/Instancer") || hit.instanceIndex != 1 ||
+            !NearVec3f(hit.position, GfVec3f(110.0f, 0.0f, 0.0f)) ||
+            !NearVec3f(hit.normal, GfVec3f(0.0f, 0.0f, -1.0f)))
+            return fail("wrong hit on PointInstancer instance 1");
+
+        // Instance 2: masked invisible -> must miss
+        if (RaycastMesh(*stage, GfRay(GfVec3d(120.0, 0.0, 10.0), GfVec3d(0, 0, -1)), hit))
+            return fail("masked PointInstancer instance 2 should not hit");
+
+        // Instance 3: instanceable child inside PointInstancer prototype
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(130.0, 0.0, 10.0), GfVec3d(0, 0, -1)), hit))
+            return fail("expected hit on PointInstancer instance 3 (instanceable child)");
+        if (hit.primPath != SdfPath("/World/Instancer/Protos/Proto2/InstChild/Quad") ||
+            hit.instancerPath != SdfPath("/World/Instancer") || hit.instanceIndex != 3 ||
+            !NearVec3f(hit.position, GfVec3f(130.0f, 0.0f, 0.0f)))
+            return fail("wrong hit on PointInstancer instance 3");
+
+        // Prototype child under PointInstancer must NOT produce a ghost hit if moved to another spot
+        UsdGeomPointInstancer ghostCheck = UsdGeomPointInstancer::Define(stage, SdfPath("/World/GhostCheck"));
+        DefineQuadMesh(stage, SdfPath("/World/GhostCheck/Proto"), 1.0f);
+        ghostCheck.CreatePrototypesRel().SetTargets(SdfPathVector{ SdfPath("/World/GhostCheck/Proto") });
+        ghostCheck.CreateProtoIndicesAttr().Set(VtIntArray{ 0 });
+        ghostCheck.CreatePositionsAttr().Set(VtArray<GfVec3f>{ { 50.0f, 0.0f, 0.0f } });
+        if (RaycastMesh(*stage, GfRay(GfVec3d(0.0, 0.0, 10.0), GfVec3d(0, 0, -1)), hit))
+            return fail("PointInstancer child prototype produced ghost hit at origin");
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(50.0, 0.0, 10.0), GfVec3d(0, 0, -1)), hit))
+            return fail("expected hit on GhostCheck instance at x=50");
+
+        // Nested PointInstancer
+        UsdGeomPointInstancer outer = UsdGeomPointInstancer::Define(stage, SdfPath("/World/OuterInstancer"));
+        UsdGeomPointInstancer inner = UsdGeomPointInstancer::Define(stage, SdfPath("/World/OuterInstancer/InnerInstancer"));
+        DefineQuadMesh(stage, SdfPath("/World/OuterInstancer/InnerInstancer/Leaf"), 1.0f);
+        inner.CreatePrototypesRel().SetTargets(SdfPathVector{ SdfPath("/World/OuterInstancer/InnerInstancer/Leaf") });
+        inner.CreateProtoIndicesAttr().Set(VtIntArray{ 0 });
+        inner.CreatePositionsAttr().Set(VtArray<GfVec3f>{ { 0.0f, 5.0f, 0.0f } });
+        outer.CreatePrototypesRel().SetTargets(SdfPathVector{ SdfPath("/World/OuterInstancer/InnerInstancer") });
+        outer.CreateProtoIndicesAttr().Set(VtIntArray{ 0 });
+        outer.CreatePositionsAttr().Set(VtArray<GfVec3f>{ { 200.0f, 0.0f, 1.0f } });
+
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(200.0, 5.0, 10.0), GfVec3d(0, 0, -1)), hit))
+            return fail("expected hit on nested PointInstancer");
+        if (hit.primPath != SdfPath("/World/OuterInstancer/InnerInstancer/Leaf") ||
+            !NearVec3f(hit.position, GfVec3f(200.0f, 5.0f, 1.0f)))
+            return fail("wrong hit on nested PointInstancer");
+    }
+
+    // 6. Time-sampled transform and points
+    {
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+        UsdGeomMesh animMesh = DefineQuadMesh(stage, SdfPath("/World/AnimMesh"), 1.0f);
+        UsdGeomXformOp translateOp = animMesh.AddTranslateOp();
+        translateOp.Set(GfVec3d(0.0, 0.0, 0.0), UsdTimeCode(0.0));
+        translateOp.Set(GfVec3d(0.0, 0.0, 4.0), UsdTimeCode(10.0));
+
+        RaycastHit hit;
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(0, 0, 10), GfVec3d(0, 0, -1)), hit, UsdTimeCode(10.0)))
+            return fail("expected hit on animated mesh at time 10");
+        if (!NearVec3f(hit.position, GfVec3f(0.0f, 0.0f, 4.0f)))
+            return fail("wrong hit position on animated mesh at time 10");
+    }
+
+    return true;
+}
+
 int main()
 {
     if (!TestNormalMaps() || !TestHalfNormalMaps() || !TestNormalMapPageBoundary() || !TestNormalizeVectors() || !TestLerp() ||
-        !TestTransforms() || !TestTangents() || !Verify({}) || !TestPageBoundary()) return 1;
+        !TestTransforms() || !TestTangents() || !TestRaycastMesh() || !Verify({}) || !TestPageBoundary()) return 1;
     std::mt19937 random(0x4132);
     std::uniform_real_distribution<float> distribution(-10000.0f, 10000.0f);
     std::vector<GfVec3f> points(1024 * 1024);
