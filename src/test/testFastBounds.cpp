@@ -1010,6 +1010,17 @@ static bool TestRaycastMesh()
                 !NearVec3f(hit.position, GfVec3f(12.3f, -7.6f, 0.0f)) ||
                 !NearVec3f(hit.normal, GfVec3f(0.0f, 0.0f, 1.0f)))
                 return fail("wrong hit on DenseTerrain");
+
+            constexpr int kDenseQueries = 200;
+            const auto denseStart = std::chrono::steady_clock::now();
+            for (int q = 0; q < kDenseQueries; ++q) {
+                const double x = -50.0 + 100.0 * (static_cast<double>(q) / kDenseQueries);
+                if (!denseCtx->Raycast(GfRay(GfVec3d(x, -7.6, 50.0), GfVec3d(0, 0, -1)), hit))
+                    return fail("expected hit on DenseTerrain sweep");
+            }
+            const double denseMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - denseStart).count();
+            std::cout << "DenseTerrain (32768 tris) " << kDenseQueries << " queries: "
+                      << denseMs << " ms (" << (denseMs / kDenseQueries) << " ms/ray)\n";
         }
 
         // Stack 32 overlapping meshes along Z to exercise parallel per-mesh raycast & deterministic closest selection
@@ -1036,6 +1047,78 @@ static bool TestRaycastMesh()
         const double queryMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - queryStart).count();
         std::cout << "RaycastContext build: " << buildMs << " ms, " << kQueries << " queries: "
                   << queryMs << " ms (" << (queryMs / kQueries) << " ms/ray)\n";
+    }
+
+    // 9. SIMD packet tail sizes (triangle counts 1..17, degenerate triangles, instance counts 1..9)
+    {
+        for (int triCount : { 1, 2, 7, 8, 9, 15, 16, 17 }) {
+            UsdStageRefPtr stage = UsdStage::CreateInMemory();
+            VtArray<GfVec3f> pts;
+            VtIntArray counts;
+            VtIntArray indices;
+            for (int t = 0; t < triCount; ++t) {
+                const float x0 = static_cast<float>(t) * 2.0f;
+                const int base = static_cast<int>(pts.size());
+                if (t == 3 && triCount > 5) {
+                    // Degenerate triangle in the middle of a packet
+                    pts.push_back(GfVec3f(x0, 0.0f, 0.0f));
+                    pts.push_back(GfVec3f(x0, 0.0f, 0.0f));
+                    pts.push_back(GfVec3f(x0 + 1.0f, 0.0f, 0.0f));
+                }
+                else {
+                    pts.push_back(GfVec3f(x0, -0.5f, static_cast<float>(t)));
+                    pts.push_back(GfVec3f(x0 + 1.0f, -0.5f, static_cast<float>(t)));
+                    pts.push_back(GfVec3f(x0 + 0.5f, 0.5f, static_cast<float>(t)));
+                }
+                counts.push_back(3);
+                indices.push_back(base);
+                indices.push_back(base + 1);
+                indices.push_back(base + 2);
+            }
+            UsdGeomMesh mesh = UsdGeomMesh::Define(stage, SdfPath("/World/Strip"));
+            mesh.CreatePointsAttr().Set(pts);
+            mesh.CreateFaceVertexCountsAttr().Set(counts);
+            mesh.CreateFaceVertexIndicesAttr().Set(indices);
+
+            IRaycastContextPtr ctx = CreateRaycastContext(*stage);
+            for (int t = 0; t < triCount; ++t) {
+                const double x = static_cast<double>(t) * 2.0 + 0.5;
+                RaycastHit hit;
+                const bool expectHit = !(t == 3 && triCount > 5);
+                const bool didHit = ctx->Raycast(GfRay(GfVec3d(x, 0.0, 100.0), GfVec3d(0, 0, -1)), hit);
+                if (didHit != expectHit)
+                    return fail("SIMD packet tail hit mismatch");
+                if (expectHit && !NearVec3f(hit.position, GfVec3f(static_cast<float>(x), 0.0f, static_cast<float>(t))))
+                    return fail("SIMD packet tail hit position mismatch");
+                // Also test backside hit (ray from below)
+                const bool didHitBack = ctx->Raycast(GfRay(GfVec3d(x, 0.0, -100.0), GfVec3d(0, 0, 1)), hit);
+                if (didHitBack != expectHit)
+                    return fail("SIMD packet tail backside hit mismatch");
+            }
+        }
+
+        // Instance counts across 4-wide AABB packet boundaries (1..9) + selective ignore
+        for (int instCount : { 1, 3, 4, 5, 7, 9 }) {
+            UsdStageRefPtr stage = UsdStage::CreateInMemory();
+            for (int i = 0; i < instCount; ++i) {
+                UsdGeomMesh m = DefineQuadMesh(stage, SdfPath("/World/Box_" + std::to_string(i)), 0.5f);
+                UsdGeomXformCommonAPI(m).SetTranslate(GfVec3d(static_cast<double>(i) * 4.0, 0.0, static_cast<double>(i)));
+            }
+            IRaycastContextPtr ctx = CreateRaycastContext(*stage);
+            for (int i = 0; i < instCount; ++i) {
+                RaycastHit hit;
+                const double x = static_cast<double>(i) * 4.0;
+                if (!ctx->Raycast(GfRay(GfVec3d(x, 0.0, 50.0), GfVec3d(0, 0, -1)), hit))
+                    return fail("expected hit on 4-wide AABB tail instance");
+                if (hit.primPath != SdfPath("/World/Box_" + std::to_string(i)) ||
+                    !NearVec3f(hit.position, GfVec3f(static_cast<float>(x), 0.0f, static_cast<float>(i))))
+                    return fail("wrong hit on 4-wide AABB tail instance");
+            }
+            // Miss outside all instances
+            RaycastHit missHit;
+            if (ctx->Raycast(GfRay(GfVec3d(-10.0, 0.0, 50.0), GfVec3d(0, 0, -1)), missHit))
+                return fail("expected miss outside 4-wide AABB tail instances");
+        }
     }
 
     return true;

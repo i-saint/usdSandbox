@@ -1779,10 +1779,42 @@ bool SetJointsPerVertex(MeshData& dst, int n)
 
 namespace {
 
+struct alignas(32) TrianglePacket8
+{
+    float v0x[8];
+    float v0y[8];
+    float v0z[8];
+    float e1x[8];
+    float e1y[8];
+    float e1z[8];
+    float e2x[8];
+    float e2y[8];
+    float e2z[8];
+};
+static_assert(alignof(TrianglePacket8) == 32);
+
+struct alignas(32) BoundsPacket4
+{
+    double minX[4];
+    double minY[4];
+    double minZ[4];
+    double maxX[4];
+    double maxY[4];
+    double maxZ[4];
+};
+static_assert(alignof(BoundsPacket4) == 32);
+
+struct RaycastCandidate
+{
+    size_t instanceArrayIndex = 0;
+    double enterT = 0.0;
+};
+
 struct CachedTriangleMesh
 {
     VtArray<GfVec3f> points;
     std::vector<int> triangleIndices;
+    std::vector<TrianglePacket8> packets;
     GfRange3f localBounds;
     bool isLeftHanded = false;
     bool valid = false;
@@ -2070,6 +2102,35 @@ static void BuildCachedTriangleMesh(const UsdGeomMesh& mesh, UsdTimeCode time, T
     if (!cached.triangleIndices.empty()) {
         cached.localBounds = FastBounds(cached.points);
         cached.valid = !cached.localBounds.IsEmpty();
+        if (cached.valid) {
+            const size_t triCount = cached.triangleIndices.size() / 3;
+            const size_t packetCount = (triCount + 7) / 8;
+            cached.packets.assign(packetCount, TrianglePacket8{});
+            const GfVec3f* points = cached.points.cdata();
+            const int* triIndices = cached.triangleIndices.data();
+            for (size_t p = 0; p < packetCount; ++p) {
+                TrianglePacket8& pkt = cached.packets[p];
+                const size_t baseTri = p * 8;
+                const size_t laneCount = std::min<size_t>(8, triCount - baseTri);
+                for (size_t lane = 0; lane < laneCount; ++lane) {
+                    const size_t i = (baseTri + lane) * 3;
+                    const GfVec3f& v0 = points[triIndices[i]];
+                    const GfVec3f& v1 = points[triIndices[i + 1]];
+                    const GfVec3f& v2 = points[triIndices[i + 2]];
+                    const GfVec3f e1 = v1 - v0;
+                    const GfVec3f e2 = v2 - v0;
+                    pkt.v0x[lane] = v0[0];
+                    pkt.v0y[lane] = v0[1];
+                    pkt.v0z[lane] = v0[2];
+                    pkt.e1x[lane] = e1[0];
+                    pkt.e1y[lane] = e1[1];
+                    pkt.e1z[lane] = e1[2];
+                    pkt.e2x[lane] = e2[0];
+                    pkt.e2y[lane] = e2[1];
+                    pkt.e2z[lane] = e2[2];
+                }
+            }
+        }
     }
 }
 
@@ -2080,7 +2141,8 @@ struct TriangleHit
     bool hit = false;
 };
 
-static TriangleHit IntersectMeshTrianglesRange(
+// 参考用スカラー実装（元の交差判定）
+[[maybe_unused]] static TriangleHit IntersectMeshTrianglesRangeScalar(
     const CachedTriangleMesh& mesh,
     const GfVec3f& localOrigin,
     const GfVec3f& localDir,
@@ -2136,6 +2198,284 @@ static TriangleHit IntersectMeshTrianglesRange(
     return result;
 }
 
+// Requires AVX2. 8 三角形パケットに対して Möller-Trumbore 交差判定を行う。
+static TriangleHit IntersectMeshTrianglesPacketsAVX2(
+    const CachedTriangleMesh& mesh,
+    const GfVec3f& localOrigin,
+    const GfVec3f& localDir,
+    size_t pktBegin,
+    size_t pktEnd,
+    double maxT)
+{
+    TriangleHit result;
+    result.t = maxT;
+    if (pktBegin >= pktEnd) {
+        return result;
+    }
+
+    const __m256 ox = _mm256_set1_ps(localOrigin[0]);
+    const __m256 oy = _mm256_set1_ps(localOrigin[1]);
+    const __m256 oz = _mm256_set1_ps(localOrigin[2]);
+    const __m256 dx = _mm256_set1_ps(localDir[0]);
+    const __m256 dy = _mm256_set1_ps(localDir[1]);
+    const __m256 dz = _mm256_set1_ps(localDir[2]);
+
+    const __m256 detEps = _mm256_set1_ps(1e-12f);
+    const __m256 baryMin = _mm256_set1_ps(-1e-6f);
+    const __m256 baryMax = _mm256_set1_ps(1.0f + 1e-6f);
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256 signMask = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(0x80000000u)));
+
+    const float maxTFloat = std::isinf(maxT)
+        ? std::numeric_limits<float>::infinity()
+        : std::nextafter(static_cast<float>(maxT), std::numeric_limits<float>::infinity());
+    __m256 bestT = _mm256_set1_ps(maxTFloat);
+
+    const TrianglePacket8* packets = mesh.packets.data();
+    for (size_t p = pktBegin; p < pktEnd; ++p) {
+        const TrianglePacket8& pkt = packets[p];
+
+        const __m256 e2x = _mm256_load_ps(pkt.e2x);
+        const __m256 e2y = _mm256_load_ps(pkt.e2y);
+        const __m256 e2z = _mm256_load_ps(pkt.e2z);
+
+        // pvec = cross(localDir, e2)
+        const __m256 px = _mm256_sub_ps(_mm256_mul_ps(dy, e2z), _mm256_mul_ps(dz, e2y));
+        const __m256 py = _mm256_sub_ps(_mm256_mul_ps(dz, e2x), _mm256_mul_ps(dx, e2z));
+        const __m256 pz = _mm256_sub_ps(_mm256_mul_ps(dx, e2y), _mm256_mul_ps(dy, e2x));
+
+        const __m256 e1x = _mm256_load_ps(pkt.e1x);
+        const __m256 e1y = _mm256_load_ps(pkt.e1y);
+        const __m256 e1z = _mm256_load_ps(pkt.e1z);
+
+        // det = dot(e1, pvec)
+        const __m256 det = _mm256_add_ps(
+            _mm256_mul_ps(e1x, px),
+            _mm256_add_ps(_mm256_mul_ps(e1y, py), _mm256_mul_ps(e1z, pz)));
+        const __m256 absDet = _mm256_and_ps(det, absMask);
+        __m256 mask = _mm256_cmp_ps(absDet, detEps, _CMP_GE_OQ);
+        if (_mm256_movemask_ps(mask) == 0) {
+            continue;
+        }
+
+        // tvec = localOrigin - v0
+        const __m256 tx = _mm256_sub_ps(ox, _mm256_load_ps(pkt.v0x));
+        const __m256 ty = _mm256_sub_ps(oy, _mm256_load_ps(pkt.v0y));
+        const __m256 tz = _mm256_sub_ps(oz, _mm256_load_ps(pkt.v0z));
+
+        // 除算を避けるため det の符号を揃えて重心座標 u を判定する。
+        const __m256 signBit = _mm256_and_ps(det, signMask);
+        const __m256 uNum = _mm256_add_ps(
+            _mm256_mul_ps(tx, px),
+            _mm256_add_ps(_mm256_mul_ps(ty, py), _mm256_mul_ps(tz, pz)));
+        const __m256 signedU = _mm256_xor_ps(uNum, signBit);
+        const __m256 baryMinScaled = _mm256_mul_ps(baryMin, absDet);
+        const __m256 baryMaxScaled = _mm256_mul_ps(baryMax, absDet);
+
+        mask = _mm256_and_ps(mask, _mm256_cmp_ps(signedU, baryMinScaled, _CMP_GE_OQ));
+        mask = _mm256_and_ps(mask, _mm256_cmp_ps(signedU, baryMaxScaled, _CMP_LE_OQ));
+        if (_mm256_movemask_ps(mask) == 0) {
+            continue;
+        }
+
+        // qvec = cross(tvec, e1)
+        const __m256 qx = _mm256_sub_ps(_mm256_mul_ps(ty, e1z), _mm256_mul_ps(tz, e1y));
+        const __m256 qy = _mm256_sub_ps(_mm256_mul_ps(tz, e1x), _mm256_mul_ps(tx, e1z));
+        const __m256 qz = _mm256_sub_ps(_mm256_mul_ps(tx, e1y), _mm256_mul_ps(ty, e1x));
+
+        const __m256 vNum = _mm256_add_ps(
+            _mm256_mul_ps(dx, qx),
+            _mm256_add_ps(_mm256_mul_ps(dy, qy), _mm256_mul_ps(dz, qz)));
+        const __m256 signedV = _mm256_xor_ps(vNum, signBit);
+
+        mask = _mm256_and_ps(mask, _mm256_cmp_ps(signedV, baryMinScaled, _CMP_GE_OQ));
+        mask = _mm256_and_ps(mask, _mm256_cmp_ps(_mm256_add_ps(signedU, signedV), baryMaxScaled, _CMP_LE_OQ));
+        if (_mm256_movemask_ps(mask) == 0) {
+            continue;
+        }
+
+        // u, v を通過したレーンがある場合のみ t = dot(e2, qvec) / det を計算する。
+        const __m256 tNum = _mm256_add_ps(
+            _mm256_mul_ps(e2x, qx),
+            _mm256_add_ps(_mm256_mul_ps(e2y, qy), _mm256_mul_ps(e2z, qz)));
+        const __m256 tVec = _mm256_div_ps(tNum, det);
+
+        mask = _mm256_and_ps(mask, _mm256_cmp_ps(tVec, zero, _CMP_GE_OQ));
+        mask = _mm256_and_ps(mask, _mm256_cmp_ps(tVec, bestT, _CMP_LE_OQ));
+        const int hitMask = _mm256_movemask_ps(mask);
+        if (hitMask != 0) {
+            alignas(32) float tVals[8];
+            _mm256_store_ps(tVals, tVec);
+            for (int lane = 0; lane < 8; ++lane) {
+                if ((hitMask & (1 << lane)) == 0) {
+                    continue;
+                }
+                const double td = static_cast<double>(tVals[lane]);
+                if (result.hit ? (td < result.t) : (td <= maxT)) {
+                    result.t = td;
+                    const GfVec3f e1(pkt.e1x[lane], pkt.e1y[lane], pkt.e1z[lane]);
+                    const GfVec3f e2(pkt.e2x[lane], pkt.e2y[lane], pkt.e2z[lane]);
+                    result.localNormal = GfCross(e1, e2);
+                    result.hit = true;
+                    bestT = _mm256_set1_ps(tVals[lane]);
+                }
+            }
+        }
+    }
+
+    _mm256_zeroupper();
+    return result;
+}
+
+// 参考用スカラー実装（元のワールド AABB ブロードフェーズ）
+[[maybe_unused]] static void CollectCandidatesScalar(
+    const PrecomputedRay& preRay,
+    const std::vector<MeshInstance>& instances,
+    const std::vector<uint8_t>& ignoredMask,
+    std::span<const SdfPath> extraIgnorePaths,
+    std::vector<RaycastCandidate>& outCandidates)
+{
+    const double infT = std::numeric_limits<double>::infinity();
+    const bool hasContextMask = !ignoredMask.empty();
+    const bool hasExtraIgnore = !extraIgnorePaths.empty();
+
+    for (size_t i = 0; i < instances.size(); ++i) {
+        if (hasContextMask && ignoredMask[i]) {
+            continue;
+        }
+        const MeshInstance& inst = instances[i];
+        if (hasExtraIgnore && IsInstanceIgnored(inst, extraIgnorePaths)) {
+            continue;
+        }
+        double enterT = 0.0;
+        if (IntersectRayRangeD(preRay, inst.worldBounds, infT, enterT)) {
+            outCandidates.push_back(RaycastCandidate{ i, enterT });
+        }
+    }
+}
+
+// Requires AVX2. 4 インスタンス同時にワールド AABB スラブ判定を行う。
+static void CollectCandidatesAVX2(
+    const PrecomputedRay& preRay,
+    const std::vector<MeshInstance>& instances,
+    const std::vector<BoundsPacket4>& boundsPackets,
+    const std::vector<uint8_t>& ignoredMask,
+    std::span<const SdfPath> extraIgnorePaths,
+    std::vector<RaycastCandidate>& outCandidates)
+{
+    if (boundsPackets.empty()) {
+        return;
+    }
+
+    const __m256d ox = _mm256_set1_pd(preRay.origin[0]);
+    const __m256d oy = _mm256_set1_pd(preRay.origin[1]);
+    const __m256d oz = _mm256_set1_pd(preRay.origin[2]);
+    const __m256d invX = _mm256_set1_pd(preRay.invDir[0]);
+    const __m256d invY = _mm256_set1_pd(preRay.invDir[1]);
+    const __m256d invZ = _mm256_set1_pd(preRay.invDir[2]);
+    const __m256d zero = _mm256_setzero_pd();
+    const __m256d inf = _mm256_set1_pd(std::numeric_limits<double>::infinity());
+    const __m256d allTrue = _mm256_cmp_pd(zero, zero, _CMP_EQ_OQ);
+
+    const bool hasContextMask = !ignoredMask.empty();
+    const bool hasExtraIgnore = !extraIgnorePaths.empty();
+    const size_t instanceCount = instances.size();
+    const size_t packetCount = boundsPackets.size();
+
+    for (size_t p = 0; p < packetCount; ++p) {
+        const size_t baseIdx = p * 4;
+        const size_t laneCount = std::min<size_t>(4, instanceCount - baseIdx);
+
+        int activeMask = (1 << laneCount) - 1;
+        if (hasContextMask) {
+            for (size_t lane = 0; lane < laneCount; ++lane) {
+                if (ignoredMask[baseIdx + lane]) {
+                    activeMask &= ~(1 << lane);
+                }
+            }
+        }
+        if (activeMask == 0) {
+            continue;
+        }
+        if (hasExtraIgnore) {
+            for (size_t lane = 0; lane < laneCount; ++lane) {
+                if ((activeMask & (1 << lane)) && IsInstanceIgnored(instances[baseIdx + lane], extraIgnorePaths)) {
+                    activeMask &= ~(1 << lane);
+                }
+            }
+            if (activeMask == 0) {
+                continue;
+            }
+        }
+
+        const BoundsPacket4& pkt = boundsPackets[p];
+        __m256d tMin = zero;
+        __m256d tMax = inf;
+        __m256d valid = allTrue;
+
+        // X 軸
+        {
+            const __m256d bMin = _mm256_load_pd(pkt.minX);
+            const __m256d bMax = _mm256_load_pd(pkt.maxX);
+            if (preRay.isParallel[0]) {
+                valid = _mm256_and_pd(valid, _mm256_cmp_pd(ox, bMin, _CMP_GE_OQ));
+                valid = _mm256_and_pd(valid, _mm256_cmp_pd(ox, bMax, _CMP_LE_OQ));
+            }
+            else {
+                const __m256d t0 = _mm256_mul_pd(_mm256_sub_pd(bMin, ox), invX);
+                const __m256d t1 = _mm256_mul_pd(_mm256_sub_pd(bMax, ox), invX);
+                tMin = _mm256_max_pd(tMin, _mm256_min_pd(t0, t1));
+                tMax = _mm256_min_pd(tMax, _mm256_max_pd(t0, t1));
+            }
+        }
+        // Y 軸
+        {
+            const __m256d bMin = _mm256_load_pd(pkt.minY);
+            const __m256d bMax = _mm256_load_pd(pkt.maxY);
+            if (preRay.isParallel[1]) {
+                valid = _mm256_and_pd(valid, _mm256_cmp_pd(oy, bMin, _CMP_GE_OQ));
+                valid = _mm256_and_pd(valid, _mm256_cmp_pd(oy, bMax, _CMP_LE_OQ));
+            }
+            else {
+                const __m256d t0 = _mm256_mul_pd(_mm256_sub_pd(bMin, oy), invY);
+                const __m256d t1 = _mm256_mul_pd(_mm256_sub_pd(bMax, oy), invY);
+                tMin = _mm256_max_pd(tMin, _mm256_min_pd(t0, t1));
+                tMax = _mm256_min_pd(tMax, _mm256_max_pd(t0, t1));
+            }
+        }
+        // Z 軸
+        {
+            const __m256d bMin = _mm256_load_pd(pkt.minZ);
+            const __m256d bMax = _mm256_load_pd(pkt.maxZ);
+            if (preRay.isParallel[2]) {
+                valid = _mm256_and_pd(valid, _mm256_cmp_pd(oz, bMin, _CMP_GE_OQ));
+                valid = _mm256_and_pd(valid, _mm256_cmp_pd(oz, bMax, _CMP_LE_OQ));
+            }
+            else {
+                const __m256d t0 = _mm256_mul_pd(_mm256_sub_pd(bMin, oz), invZ);
+                const __m256d t1 = _mm256_mul_pd(_mm256_sub_pd(bMax, oz), invZ);
+                tMin = _mm256_max_pd(tMin, _mm256_min_pd(t0, t1));
+                tMax = _mm256_min_pd(tMax, _mm256_max_pd(t0, t1));
+            }
+        }
+
+        valid = _mm256_and_pd(valid, _mm256_cmp_pd(tMin, tMax, _CMP_LE_OQ));
+        const int hitMask = _mm256_movemask_pd(valid) & activeMask;
+        if (hitMask != 0) {
+            alignas(32) double enterTs[4];
+            _mm256_store_pd(enterTs, tMin);
+            for (size_t lane = 0; lane < laneCount; ++lane) {
+                if (hitMask & (1 << lane)) {
+                    outCandidates.push_back(RaycastCandidate{ baseIdx + lane, enterTs[lane] });
+                }
+            }
+        }
+    }
+
+    _mm256_zeroupper();
+}
+
 class RaycastContext final : public IRaycastContext
 {
 public:
@@ -2143,6 +2483,7 @@ public:
     {
         meshes.clear();
         instances.clear();
+        worldBoundsPackets.clear();
         ignoredMask.clear();
 
         const UsdPrim pseudoRoot = stage.GetPseudoRoot();
@@ -2212,6 +2553,28 @@ public:
         instances.erase(
             std::remove_if(instances.begin(), instances.end(), [](const MeshInstance& inst) { return !inst.valid; }),
             instances.end());
+
+        // AVX2 ブロードフェーズ用に 4 インスタンス単位のワールド AABB パケットを構築する。
+        const size_t validInstanceCount = instances.size();
+        const size_t boundsPacketCount = (validInstanceCount + 3) / 4;
+        worldBoundsPackets.assign(boundsPacketCount, BoundsPacket4{});
+        constexpr double kBoundEps = 1e-6;
+        for (size_t p = 0; p < boundsPacketCount; ++p) {
+            BoundsPacket4& pkt = worldBoundsPackets[p];
+            const size_t baseIdx = p * 4;
+            const size_t laneCount = std::min<size_t>(4, validInstanceCount - baseIdx);
+            for (size_t lane = 0; lane < laneCount; ++lane) {
+                const GfRange3d& r = instances[baseIdx + lane].worldBounds;
+                const GfVec3d& minPt = r.GetMin();
+                const GfVec3d& maxPt = r.GetMax();
+                pkt.minX[lane] = minPt[0] - kBoundEps;
+                pkt.minY[lane] = minPt[1] - kBoundEps;
+                pkt.minZ[lane] = minPt[2] - kBoundEps;
+                pkt.maxX[lane] = maxPt[0] + kBoundEps;
+                pkt.maxY[lane] = maxPt[1] + kBoundEps;
+                pkt.maxZ[lane] = maxPt[2] + kBoundEps;
+            }
+        }
     }
 
     void SetIgnorePrims(std::span<const SdfPath> ignorePaths) override
@@ -2249,37 +2612,16 @@ public:
 
         const PrecomputedRay preRay = MakePrecomputedRay(rayOrigin, rayDir);
 
-        struct Candidate
-        {
-            size_t instanceArrayIndex = 0;
-            double enterT = 0.0;
-        };
-
-        std::vector<Candidate> candidates;
+        std::vector<RaycastCandidate> candidates;
         const double infT = std::numeric_limits<double>::infinity();
-        const bool hasContextMask = !ignoredMask.empty();
-        const bool hasExtraIgnore = !extraIgnorePaths.empty();
-
-        for (size_t i = 0; i < instances.size(); ++i) {
-            if (hasContextMask && ignoredMask[i]) {
-                continue;
-            }
-            const MeshInstance& inst = instances[i];
-            if (hasExtraIgnore && IsInstanceIgnored(inst, extraIgnorePaths)) {
-                continue;
-            }
-            double enterT = 0.0;
-            if (IntersectRayRangeD(preRay, inst.worldBounds, infT, enterT)) {
-                candidates.push_back(Candidate{ i, enterT });
-            }
-        }
+        CollectCandidatesAVX2(preRay, instances, worldBoundsPackets, ignoredMask, extraIgnorePaths, candidates);
 
         if (candidates.empty()) {
             return false;
         }
 
         if (candidates.size() > 1) {
-            std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+            std::sort(candidates.begin(), candidates.end(), [](const RaycastCandidate& a, const RaycastCandidate& b) {
                 if (a.enterT != b.enterT) {
                     return a.enterT < b.enterT;
                 }
@@ -2312,17 +2654,17 @@ public:
             if (IntersectRayRangeF(localOriginD, localDirD, mesh.localBounds, infT)) {
                 const GfVec3f localOrigin(localOriginD);
                 const GfVec3f localDir(localDirD);
-                const size_t triCount = mesh.triangleIndices.size() / 3;
-                constexpr size_t kParallelTriThreshold = 8192;
+                const size_t packetCount = mesh.packets.size();
+                constexpr size_t kParallelPacketThreshold = 1024; // 8192 triangles
                 TriangleHit triHit;
-                if (triCount >= kParallelTriThreshold) {
+                if (packetCount >= kParallelPacketThreshold) {
                     std::atomic<double> sharedBestT(infT);
                     triHit = WorkParallelReduceN(
                         TriangleHit{},
-                        triCount,
+                        packetCount,
                         [&](size_t begin, size_t end, const TriangleHit& init) {
                             const double limit = std::min(init.t, sharedBestT.load(std::memory_order_relaxed));
-                            TriangleHit local = IntersectMeshTrianglesRange(mesh, localOrigin, localDir, begin, end, limit);
+                            TriangleHit local = IntersectMeshTrianglesPacketsAVX2(mesh, localOrigin, localDir, begin, end, limit);
                             if (local.hit) {
                                 double prev = sharedBestT.load(std::memory_order_relaxed);
                                 while (local.t < prev && !sharedBestT.compare_exchange_weak(prev, local.t, std::memory_order_relaxed)) {
@@ -2335,10 +2677,10 @@ public:
                             if (!b.hit) return a;
                             return a.t <= b.t ? a : b;
                         },
-                        2048);
+                        256);
                 }
                 else {
-                    triHit = IntersectMeshTrianglesRange(mesh, localOrigin, localDir, 0, triCount, infT);
+                    triHit = IntersectMeshTrianglesPacketsAVX2(mesh, localOrigin, localDir, 0, packetCount, infT);
                 }
                 if (triHit.hit) {
                     best.hit = true;
@@ -2357,7 +2699,7 @@ public:
                 [&](size_t begin, size_t end, const InstanceHit& init) {
                     InstanceHit localBest = init;
                     for (size_t c = begin; c < end; ++c) {
-                        const Candidate& cand = candidates[c];
+                        const RaycastCandidate& cand = candidates[c];
                         const double currentLimit = std::min(
                             localBest.t,
                             sharedBestT.load(std::memory_order_relaxed));
@@ -2375,9 +2717,8 @@ public:
 
                         const GfVec3f localOrigin(localOriginD);
                         const GfVec3f localDir(localDirD);
-                        const size_t triCount = mesh.triangleIndices.size() / 3;
-                        const TriangleHit triHit = IntersectMeshTrianglesRange(
-                            mesh, localOrigin, localDir, 0, triCount, currentLimit);
+                        const TriangleHit triHit = IntersectMeshTrianglesPacketsAVX2(
+                            mesh, localOrigin, localDir, 0, mesh.packets.size(), currentLimit);
                         if (triHit.hit) {
                             InstanceHit candidateHit;
                             candidateHit.hit = true;
@@ -2583,6 +2924,7 @@ private:
 
     std::vector<CachedTriangleMesh> meshes;
     std::vector<MeshInstance> instances;
+    std::vector<BoundsPacket4> worldBoundsPackets;
     std::vector<uint8_t> ignoredMask;
 };
 
