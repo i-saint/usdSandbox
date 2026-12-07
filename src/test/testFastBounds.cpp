@@ -869,6 +869,175 @@ static bool TestRaycastMesh()
             return fail("wrong hit position on animated mesh at time 10");
     }
 
+    // 7. Reusable IRaycastContext + ignorePaths (build-time, SetIgnorePrims, per-query)
+    {
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+
+        // Shared asset & external hidden prototype
+        stage->CreateClassPrim(SdfPath("/_Lib"));
+        UsdGeomXform libAsset = UsdGeomXform::Define(stage, SdfPath("/_Lib/Asset"));
+        DefineQuadMesh(stage, SdfPath("/_Lib/Asset/Quad"), 1.0f);
+
+        UsdGeomScope sharedProtos = UsdGeomScope::Define(stage, SdfPath("/SharedProtos"));
+        sharedProtos.CreateVisibilityAttr().Set(UsdGeomTokens->invisible);
+        DefineQuadMesh(stage, SdfPath("/SharedProtos/Rock"), 1.0f);
+
+        // Ground mesh at z = 0
+        DefineQuadMesh(stage, SdfPath("/World/Ground"), 100.0f);
+
+        // Real PointInstancer using /SharedProtos/Rock at (30, 0, 2)
+        UsdGeomPointInstancer realInst = UsdGeomPointInstancer::Define(stage, SdfPath("/World/RealInstancer"));
+        realInst.CreatePrototypesRel().SetTargets(SdfPathVector{ SdfPath("/SharedProtos/Rock") });
+        realInst.CreateProtoIndicesAttr().Set(VtIntArray{ 0 });
+        realInst.CreatePositionsAttr().Set(VtArray<GfVec3f>{ { 30.0f, 0.0f, 2.0f } });
+
+        // Drag-and-drop preview hierarchy at /World/__Preview containing:
+        // - Direct mesh at (0, 0, 5)
+        // - Instanceable child at (10, 0, 5)
+        // - PointInstancer referencing external /SharedProtos/Rock at (20, 0, 5)
+        UsdGeomXform::Define(stage, SdfPath("/World/__Preview"));
+        UsdGeomMesh previewMesh = DefineQuadMesh(stage, SdfPath("/World/__Preview/Body"), 1.0f);
+        UsdGeomXformCommonAPI(previewMesh).SetTranslate(GfVec3d(0.0, 0.0, 5.0));
+
+        UsdGeomXform previewInst = UsdGeomXform::Define(stage, SdfPath("/World/__Preview/InstPart"));
+        previewInst.GetPrim().GetReferences().AddInternalReference(SdfPath("/_Lib/Asset"));
+        previewInst.GetPrim().SetInstanceable(true);
+        UsdGeomXformCommonAPI(previewInst).SetTranslate(GfVec3d(10.0, 0.0, 5.0));
+
+        UsdGeomPointInstancer previewPI = UsdGeomPointInstancer::Define(stage, SdfPath("/World/__Preview/Scatter"));
+        previewPI.CreatePrototypesRel().SetTargets(SdfPathVector{ SdfPath("/SharedProtos/Rock") });
+        previewPI.CreateProtoIndicesAttr().Set(VtIntArray{ 0 });
+        previewPI.CreatePositionsAttr().Set(VtArray<GfVec3f>{ { 20.0f, 0.0f, 5.0f } });
+
+        const SdfPath previewRoot("/World/__Preview");
+        const std::array<SdfPath, 1> previewIgnore{ previewRoot };
+        const GfRay rayBody(GfVec3d(0.0, 0.0, 10.0), GfVec3d(0, 0, -1));
+        const GfRay rayInst(GfVec3d(10.0, 0.0, 10.0), GfVec3d(0, 0, -1));
+        const GfRay rayPI(GfVec3d(20.0, 0.0, 10.0), GfVec3d(0, 0, -1));
+        const GfRay rayRealPI(GfVec3d(30.0, 0.0, 10.0), GfVec3d(0, 0, -1));
+
+        // 7a. Build-time ignorePaths
+        {
+            IRaycastContextPtr ctx = CreateRaycastContext(*stage, UsdTimeCode::Default(), previewIgnore);
+            RaycastHit hit;
+            if (!ctx->Raycast(rayBody, hit) || hit.primPath != SdfPath("/World/Ground"))
+                return fail("build-time ignore should skip preview direct mesh");
+            if (!ctx->Raycast(rayInst, hit) || hit.primPath != SdfPath("/World/Ground"))
+                return fail("build-time ignore should skip preview instanceable mesh");
+            if (!ctx->Raycast(rayPI, hit) || hit.primPath != SdfPath("/World/Ground"))
+                return fail("build-time ignore should skip preview PointInstancer");
+            if (!ctx->Raycast(rayRealPI, hit) || hit.instancerPath != SdfPath("/World/RealInstancer"))
+                return fail("build-time ignore must not affect RealInstancer sharing external prototype");
+        }
+
+        // 7b. Dynamic SetIgnorePrims & per-query ignorePaths on retained context
+        {
+            IRaycastContextPtr ctx = CreateRaycastContext(*stage);
+            RaycastHit hit;
+
+            // Without ignore: hits preview meshes
+            if (!ctx->Raycast(rayBody, hit) || hit.primPath != SdfPath("/World/__Preview/Body"))
+                return fail("without ignore, should hit preview body");
+            if (!ctx->Raycast(rayInst, hit) || hit.primPath != SdfPath("/World/__Preview/InstPart/Quad"))
+                return fail("without ignore, should hit preview instanceable mesh");
+            if (!ctx->Raycast(rayPI, hit) || hit.instancerPath != SdfPath("/World/__Preview/Scatter"))
+                return fail("without ignore, should hit preview PointInstancer");
+
+            // Per-query ignore does not mutate context
+            if (!ctx->Raycast(rayBody, hit, previewIgnore) || hit.primPath != SdfPath("/World/Ground"))
+                return fail("per-query ignore should skip preview body");
+            if (!ctx->Raycast(rayBody, hit) || hit.primPath != SdfPath("/World/__Preview/Body"))
+                return fail("per-query ignore should not persist");
+
+            // SetIgnorePrims ignores entire preview subtree while keeping RealInstancer
+            ctx->SetIgnorePrims(previewIgnore);
+            if (!ctx->Raycast(rayBody, hit) || hit.primPath != SdfPath("/World/Ground"))
+                return fail("SetIgnorePrims should skip preview body");
+            if (!ctx->Raycast(rayInst, hit) || hit.primPath != SdfPath("/World/Ground"))
+                return fail("SetIgnorePrims should skip preview instanceable mesh");
+            if (!ctx->Raycast(rayPI, hit) || hit.primPath != SdfPath("/World/Ground"))
+                return fail("SetIgnorePrims should skip preview PointInstancer");
+            if (!ctx->Raycast(rayRealPI, hit) || hit.instancerPath != SdfPath("/World/RealInstancer"))
+                return fail("SetIgnorePrims must not skip RealInstancer");
+
+            // Clear SetIgnorePrims restores preview hits
+            ctx->SetIgnorePrims({});
+            if (!ctx->Raycast(rayBody, hit) || hit.primPath != SdfPath("/World/__Preview/Body"))
+                return fail("clearing SetIgnorePrims should restore preview hits");
+        }
+    }
+
+    // 8. Parallel multi-mesh + single dense mesh raycast & timing check
+    {
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+
+        // Build a single dense grid mesh (128x128 quads = 32768 triangles) at z = 0
+        constexpr int kGridN = 128;
+        VtArray<GfVec3f> gridPoints;
+        gridPoints.reserve((kGridN + 1) * (kGridN + 1));
+        for (int y = 0; y <= kGridN; ++y) {
+            for (int x = 0; x <= kGridN; ++x) {
+                gridPoints.push_back(GfVec3f(
+                    static_cast<float>(x) - kGridN * 0.5f,
+                    static_cast<float>(y) - kGridN * 0.5f,
+                    0.0f));
+            }
+        }
+        VtIntArray gridCounts(kGridN * kGridN, 4);
+        VtIntArray gridIndices;
+        gridIndices.reserve(kGridN * kGridN * 4);
+        for (int y = 0; y < kGridN; ++y) {
+            for (int x = 0; x < kGridN; ++x) {
+                const int i0 = y * (kGridN + 1) + x;
+                gridIndices.push_back(i0);
+                gridIndices.push_back(i0 + 1);
+                gridIndices.push_back(i0 + (kGridN + 1) + 1);
+                gridIndices.push_back(i0 + (kGridN + 1));
+            }
+        }
+        UsdGeomMesh terrain = UsdGeomMesh::Define(stage, SdfPath("/World/DenseTerrain"));
+        terrain.CreatePointsAttr().Set(gridPoints);
+        terrain.CreateFaceVertexCountsAttr().Set(gridCounts);
+        terrain.CreateFaceVertexIndicesAttr().Set(gridIndices);
+
+        // Single dense mesh raycast test (exercises parallel triangle reduction)
+        {
+            IRaycastContextPtr denseCtx = CreateRaycastContext(*stage);
+            RaycastHit hit;
+            if (!denseCtx->Raycast(GfRay(GfVec3d(12.3, -7.6, 50.0), GfVec3d(0, 0, -1)), hit))
+                return fail("expected hit on DenseTerrain");
+            if (hit.primPath != SdfPath("/World/DenseTerrain") ||
+                !NearVec3f(hit.position, GfVec3f(12.3f, -7.6f, 0.0f)) ||
+                !NearVec3f(hit.normal, GfVec3f(0.0f, 0.0f, 1.0f)))
+                return fail("wrong hit on DenseTerrain");
+        }
+
+        // Stack 32 overlapping meshes along Z to exercise parallel per-mesh raycast & deterministic closest selection
+        for (int k = 0; k < 32; ++k) {
+            UsdGeomMesh layer = DefineQuadMesh(stage, SdfPath("/World/Layer_" + std::to_string(k)), 5.0f);
+            UsdGeomXformCommonAPI(layer).SetTranslate(GfVec3d(0.0, 0.0, static_cast<double>(k + 1)));
+        }
+
+        const auto buildStart = std::chrono::steady_clock::now();
+        IRaycastContextPtr ctx = CreateRaycastContext(*stage);
+        const double buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - buildStart).count();
+
+        const auto queryStart = std::chrono::steady_clock::now();
+        constexpr int kQueries = 200;
+        for (int q = 0; q < kQueries; ++q) {
+            const double x = -2.0 + 4.0 * (static_cast<double>(q) / kQueries);
+            RaycastHit hit;
+            if (!ctx->Raycast(GfRay(GfVec3d(x, 0.0, 100.0), GfVec3d(0, 0, -1)), hit))
+                return fail("expected hit on stacked layers");
+            if (hit.primPath != SdfPath("/World/Layer_31") ||
+                !NearVec3f(hit.position, GfVec3f(static_cast<float>(x), 0.0f, 32.0f)))
+                return fail("wrong closest hit on stacked layers");
+        }
+        const double queryMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - queryStart).count();
+        std::cout << "RaycastContext build: " << buildMs << " ms, " << kQueries << " queries: "
+                  << queryMs << " ms (" << (queryMs / kQueries) << " ms/ray)\n";
+    }
+
     return true;
 }
 

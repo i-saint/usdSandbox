@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
@@ -16,6 +17,9 @@
 
 #pragma warning(push, 0)
 #pragma warning(disable: 4244 4273 4305 4996)
+#include <pxr/base/gf/range3d.h>
+#include <pxr/base/work/loops.h>
+#include <pxr/base/work/reduce.h>
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usdGeom/imageable.h>
 #include <pxr/usd/usdGeom/pointInstancer.h>
@@ -1784,19 +1788,32 @@ struct CachedTriangleMesh
     bool valid = false;
 };
 
+struct MeshInstance
+{
+    size_t meshIndex = 0;
+    GfMatrix4d meshToWorld{ 1.0 };
+    GfMatrix4d worldToLocal{ 1.0 };
+    GfMatrix4d normalMatrix{ 1.0 };
+    GfRange3d worldBounds;
+    SdfPath primPath;
+    SdfPath instancerPath;
+    std::vector<SdfPath> ancestorInstancerPaths;
+    int instanceIndex = -1;
+    bool valid = false;
+};
+
 struct PrototypeMeshEntry
 {
     SdfPath primPath;
-    SdfPath cacheKey;
-    UsdGeomMesh mesh;
-    GfMatrix4d relativeTransform;
+    size_t meshIndex = 0;
+    GfMatrix4d relativeTransform{ 1.0 };
     bool resetsXformStack = false;
 };
 
 struct PrototypeInstancerEntry
 {
     UsdGeomPointInstancer instancer;
-    GfMatrix4d relativeTransform;
+    GfMatrix4d relativeTransform{ 1.0 };
     bool resetsXformStack = false;
 };
 
@@ -1805,6 +1822,62 @@ struct CachedPrototype
     std::vector<PrototypeMeshEntry> meshes;
     std::vector<PrototypeInstancerEntry> nestedInstancers;
 };
+
+struct PrecomputedRay
+{
+    GfVec3d origin;
+    GfVec3d dir;
+    GfVec3d invDir;
+    bool isParallel[3] = { false, false, false };
+};
+
+static PrecomputedRay MakePrecomputedRay(const GfVec3d& origin, const GfVec3d& dir)
+{
+    PrecomputedRay r;
+    r.origin = origin;
+    r.dir = dir;
+    constexpr double kDirEps = 1e-12;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (std::abs(dir[axis]) < kDirEps) {
+            r.isParallel[axis] = true;
+            r.invDir[axis] = 0.0;
+        }
+        else {
+            r.isParallel[axis] = false;
+            r.invDir[axis] = 1.0 / dir[axis];
+        }
+    }
+    return r;
+}
+
+static bool IsPathIgnored(const SdfPath& path, std::span<const SdfPath> ignorePaths)
+{
+    if (path.IsEmpty()) {
+        return false;
+    }
+    for (const SdfPath& ignore : ignorePaths) {
+        if (!ignore.IsEmpty() && path.HasPrefix(ignore)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool IsInstanceIgnored(const MeshInstance& inst, std::span<const SdfPath> ignorePaths)
+{
+    if (IsPathIgnored(inst.primPath, ignorePaths)) {
+        return true;
+    }
+    if (!inst.instancerPath.IsEmpty() && IsPathIgnored(inst.instancerPath, ignorePaths)) {
+        return true;
+    }
+    for (const SdfPath& ancestor : inst.ancestorInstancerPaths) {
+        if (IsPathIgnored(ancestor, ignorePaths)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static bool IsPrimLocallyInvisible(const UsdPrim& prim, UsdTimeCode time)
 {
@@ -1826,7 +1899,63 @@ static SdfPath ResolveMeshCacheKey(const UsdPrim& prim)
     return resolved.GetPath();
 }
 
-static bool IntersectRayRange(const GfVec3d& origin, const GfVec3d& direction, const GfRange3f& range, double maxT)
+static GfRange3d ComputeWorldBounds(const GfRange3f& localBounds, const GfMatrix4d& localToWorld)
+{
+    const GfVec3d localMin(localBounds.GetMin());
+    const GfVec3d localMax(localBounds.GetMax());
+    const GfVec3d center = (localMin + localMax) * 0.5;
+    const GfVec3d half = (localMax - localMin) * 0.5;
+    const GfVec3d worldCenter = localToWorld.Transform(center);
+    GfVec3d worldHalf(0.0);
+    for (int col = 0; col < 3; ++col) {
+        worldHalf[col] =
+            std::abs(localToWorld[0][col]) * half[0] +
+            std::abs(localToWorld[1][col]) * half[1] +
+            std::abs(localToWorld[2][col]) * half[2];
+    }
+    return GfRange3d(worldCenter - worldHalf, worldCenter + worldHalf);
+}
+
+static bool IntersectRayRangeD(const PrecomputedRay& ray, const GfRange3d& range, double maxT, double& outEnterT)
+{
+    if (range.IsEmpty()) {
+        return false;
+    }
+
+    const GfVec3d& minPt = range.GetMin();
+    const GfVec3d& maxPt = range.GetMax();
+
+    double tMin = 0.0;
+    double tMax = maxT;
+    constexpr double kBoundEps = 1e-6;
+
+    for (int axis = 0; axis < 3; ++axis) {
+        const double bMin = minPt[axis] - kBoundEps;
+        const double bMax = maxPt[axis] + kBoundEps;
+        const double o = ray.origin[axis];
+        if (ray.isParallel[axis]) {
+            if (o < bMin || o > bMax) {
+                return false;
+            }
+        }
+        else {
+            double t0 = (bMin - o) * ray.invDir[axis];
+            double t1 = (bMax - o) * ray.invDir[axis];
+            if (t0 > t1) {
+                std::swap(t0, t1);
+            }
+            tMin = std::max(tMin, t0);
+            tMax = std::min(tMax, t1);
+            if (tMin > tMax) {
+                return false;
+            }
+        }
+    }
+    outEnterT = tMin;
+    return true;
+}
+
+static bool IntersectRayRangeF(const GfVec3d& origin, const GfVec3d& direction, const GfRange3f& range, double maxT)
 {
     if (range.IsEmpty()) {
         return false;
@@ -1867,39 +1996,168 @@ static bool IntersectRayRange(const GfVec3d& origin, const GfVec3d& direction, c
     return true;
 }
 
-class StageMeshRaycaster
+static void BuildCachedTriangleMesh(const UsdGeomMesh& mesh, UsdTimeCode time, Triangulator& triangulator, CachedTriangleMesh& cached)
 {
-public:
-    StageMeshRaycaster(const UsdStage& stage, const GfRay& ray, UsdTimeCode time)
-        : stage(stage)
-        , ray(ray)
-        , rayOrigin(ray.GetStartPoint())
-        , rayDir(ray.GetDirection())
-        , time(time)
-        , xformCache(time)
-    {
+    VtIntArray counts;
+    VtIntArray indices;
+    if (!mesh.GetPointsAttr().Get(&cached.points, time) ||
+        !mesh.GetFaceVertexCountsAttr().Get(&counts, time) ||
+        !mesh.GetFaceVertexIndicesAttr().Get(&indices, time) ||
+        cached.points.empty() || counts.empty() || indices.empty()) {
+        return;
     }
 
-    bool Run(RaycastHit& dst)
-    {
-        if (rayDir.GetLengthSq() <= 0.0 ||
-            !std::isfinite(rayDir[0]) || !std::isfinite(rayDir[1]) || !std::isfinite(rayDir[2]) ||
-            !std::isfinite(rayOrigin[0]) || !std::isfinite(rayOrigin[1]) || !std::isfinite(rayOrigin[2])) {
-            return false;
+    VtIntArray holes;
+    mesh.GetHoleIndicesAttr().Get(&holes, time);
+    std::unordered_set<int> holeSet;
+    if (!holes.empty()) {
+        holeSet.reserve(holes.size());
+        for (int face : holes) {
+            if (face >= 0 && static_cast<size_t>(face) < counts.size()) {
+                holeSet.insert(face);
+            }
         }
+    }
+
+    TfToken orientation;
+    if (mesh.GetOrientationAttr().Get(&orientation, time) && orientation == UsdGeomTokens->leftHanded) {
+        cached.isLeftHanded = true;
+    }
+
+    size_t estimatedTriangles = 0;
+    for (size_t face = 0; face < counts.size(); ++face) {
+        const int count = counts[face];
+        if (count >= 3 && !holeSet.contains(static_cast<int>(face))) {
+            estimatedTriangles += static_cast<size_t>(count - 2);
+        }
+    }
+    cached.triangleIndices.reserve(estimatedTriangles * 3);
+
+    const int pointCount = static_cast<int>(cached.points.size());
+    size_t offset = 0;
+    for (size_t face = 0; face < counts.size(); ++face) {
+        const int count = counts[face];
+        if (count <= 0 || static_cast<size_t>(count) > indices.size() - offset) {
+            break;
+        }
+
+        if (count >= 3 && !holeSet.contains(static_cast<int>(face))) {
+            const std::span<const int> faceIndices(indices.data() + offset, static_cast<size_t>(count));
+            bool faceValid = true;
+            for (int idx : faceIndices) {
+                if (idx < 0 || idx >= pointCount) {
+                    faceValid = false;
+                    break;
+                }
+            }
+            if (faceValid) {
+                if (count == 3) {
+                    cached.triangleIndices.push_back(faceIndices[0]);
+                    cached.triangleIndices.push_back(faceIndices[1]);
+                    cached.triangleIndices.push_back(faceIndices[2]);
+                }
+                else if (triangulator.SimpleTriangulate(faceIndices)) {
+                    for (int localIdx : triangulator.GetResult()) {
+                        cached.triangleIndices.push_back(faceIndices[localIdx]);
+                    }
+                }
+            }
+        }
+
+        offset += static_cast<size_t>(count);
+    }
+
+    if (!cached.triangleIndices.empty()) {
+        cached.localBounds = FastBounds(cached.points);
+        cached.valid = !cached.localBounds.IsEmpty();
+    }
+}
+
+struct TriangleHit
+{
+    double t = std::numeric_limits<double>::infinity();
+    GfVec3f localNormal{ 0.0f, 0.0f, 0.0f };
+    bool hit = false;
+};
+
+static TriangleHit IntersectMeshTrianglesRange(
+    const CachedTriangleMesh& mesh,
+    const GfVec3f& localOrigin,
+    const GfVec3f& localDir,
+    size_t triBegin,
+    size_t triEnd,
+    double maxT)
+{
+    const GfVec3f* points = mesh.points.cdata();
+    const int* triIndices = mesh.triangleIndices.data();
+
+    constexpr float kDetEps = 1e-12f;
+    constexpr float kBaryEps = 1e-6f;
+
+    TriangleHit result;
+    result.t = maxT;
+
+    for (size_t tri = triBegin; tri < triEnd; ++tri) {
+        const size_t i = tri * 3;
+        const GfVec3f& v0 = points[triIndices[i]];
+        const GfVec3f& v1 = points[triIndices[i + 1]];
+        const GfVec3f& v2 = points[triIndices[i + 2]];
+
+        const GfVec3f e1 = v1 - v0;
+        const GfVec3f e2 = v2 - v0;
+        const GfVec3f pvec = GfCross(localDir, e2);
+        const float triDet = GfDot(e1, pvec);
+        if (std::abs(triDet) < kDetEps) {
+            continue;
+        }
+
+        const float invDet = 1.0f / triDet;
+        const GfVec3f tvec = localOrigin - v0;
+        const float u = GfDot(tvec, pvec) * invDet;
+        if (u < -kBaryEps || u > 1.0f + kBaryEps) {
+            continue;
+        }
+
+        const GfVec3f qvec = GfCross(tvec, e1);
+        const float v = GfDot(localDir, qvec) * invDet;
+        if (v < -kBaryEps || u + v > 1.0f + kBaryEps) {
+            continue;
+        }
+
+        const float t = GfDot(e2, qvec) * invDet;
+        const double td = static_cast<double>(t);
+        if (t >= 0.0f && (result.hit ? (td < result.t) : (td <= maxT))) {
+            result.t = td;
+            result.localNormal = GfCross(e1, e2);
+            result.hit = true;
+        }
+    }
+
+    return result;
+}
+
+class RaycastContext final : public IRaycastContext
+{
+public:
+    void Build(const UsdStage& stage, UsdTimeCode time, std::span<const SdfPath> ignorePaths)
+    {
+        meshes.clear();
+        instances.clear();
+        ignoredMask.clear();
 
         const UsdPrim pseudoRoot = stage.GetPseudoRoot();
         if (!pseudoRoot) {
-            return false;
+            return;
         }
 
+        BuilderState state(stage, time, ignorePaths, instances);
         UsdPrimRange range(pseudoRoot, UsdTraverseInstanceProxies());
         for (auto it = range.begin(); it != range.end(); ++it) {
             const UsdPrim& prim = *it;
             if (prim.IsPseudoRoot()) {
                 continue;
             }
-            if (IsPrimLocallyInvisible(prim, time)) {
+            if (IsPathIgnored(prim.GetPath(), ignorePaths) || IsPrimLocallyInvisible(prim, time)) {
                 it.PruneChildren();
                 continue;
             }
@@ -1907,345 +2165,446 @@ public:
             if (const UsdGeomPointInstancer instancer{ prim }) {
                 // PointInstancer の子孫はプロトタイプ定義なので直接の走査対象から除外する。
                 it.PruneChildren();
-                const GfMatrix4d instancerToWorld = xformCache.GetLocalToWorldTransform(prim);
-                TestPointInstancer(instancer, instancerToWorld, 0);
+                const GfMatrix4d instancerToWorld = state.xformCache.GetLocalToWorldTransform(prim);
+                std::vector<SdfPath> ancestorStack;
+                state.CollectPointInstancer(instancer, instancerToWorld, ancestorStack, 0);
             }
             else if (const UsdGeomMesh mesh{ prim }) {
-                const GfMatrix4d meshToWorld = xformCache.GetLocalToWorldTransform(prim);
-                TestMesh(mesh, prim.GetPath(), ResolveMeshCacheKey(prim), meshToWorld, SdfPath(), -1);
+                const size_t meshIndex = state.RegisterMesh(mesh, ResolveMeshCacheKey(prim));
+                MeshInstance inst;
+                inst.meshIndex = meshIndex;
+                inst.meshToWorld = state.xformCache.GetLocalToWorldTransform(prim);
+                inst.primPath = prim.GetPath();
+                instances.push_back(std::move(inst));
             }
         }
 
-        if (!hasHit) {
+        // 各共有 Mesh の読み込み・SimpleTriangulate・ローカル AABB 計算を並列実行する。
+        const size_t meshCount = state.sourceMeshes.size();
+        meshes.resize(meshCount);
+        WorkParallelForN(meshCount, [&](size_t begin, size_t end) {
+            Triangulator triangulator;
+            for (size_t i = begin; i < end; ++i) {
+                BuildCachedTriangleMesh(state.sourceMeshes[i], time, triangulator, meshes[i]);
+            }
+        }, 1);
+
+        // 各インスタンスの逆行列・法線変換行列・ワールド AABB を並列計算する。
+        const size_t instanceCount = instances.size();
+        WorkParallelForN(instanceCount, [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                MeshInstance& inst = instances[i];
+                const CachedTriangleMesh& mesh = meshes[inst.meshIndex];
+                if (!mesh.valid) {
+                    continue;
+                }
+                double det = 0.0;
+                inst.worldToLocal = inst.meshToWorld.GetInverse(&det);
+                if (!std::isfinite(det) || std::abs(det) <= 1e-18) {
+                    continue;
+                }
+                inst.normalMatrix = inst.worldToLocal.GetTranspose();
+                inst.worldBounds = ComputeWorldBounds(mesh.localBounds, inst.meshToWorld);
+                inst.valid = !inst.worldBounds.IsEmpty();
+            }
+        });
+
+        instances.erase(
+            std::remove_if(instances.begin(), instances.end(), [](const MeshInstance& inst) { return !inst.valid; }),
+            instances.end());
+    }
+
+    void SetIgnorePrims(std::span<const SdfPath> ignorePaths) override
+    {
+        if (ignorePaths.empty()) {
+            ignoredMask.clear();
+            return;
+        }
+
+        ignoredMask.assign(instances.size(), 0);
+        WorkParallelForN(instances.size(), [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                if (IsInstanceIgnored(instances[i], ignorePaths)) {
+                    ignoredMask[i] = 1;
+                }
+            }
+        });
+    }
+
+    bool Raycast(const GfRay& ray, RaycastHit& dst) const override
+    {
+        return Raycast(ray, dst, {});
+    }
+
+    bool Raycast(const GfRay& ray, RaycastHit& dst, std::span<const SdfPath> extraIgnorePaths) const override
+    {
+        const GfVec3d rayOrigin = ray.GetStartPoint();
+        const GfVec3d rayDir = ray.GetDirection();
+        if (instances.empty() ||
+            rayDir.GetLengthSq() <= 0.0 ||
+            !std::isfinite(rayDir[0]) || !std::isfinite(rayDir[1]) || !std::isfinite(rayDir[2]) ||
+            !std::isfinite(rayOrigin[0]) || !std::isfinite(rayOrigin[1]) || !std::isfinite(rayOrigin[2])) {
             return false;
         }
 
-        GfVec3d localNormal = GfVec3d(bestLocalNormal);
-        if (bestIsLeftHanded) {
+        const PrecomputedRay preRay = MakePrecomputedRay(rayOrigin, rayDir);
+
+        struct Candidate
+        {
+            size_t instanceArrayIndex = 0;
+            double enterT = 0.0;
+        };
+
+        std::vector<Candidate> candidates;
+        const double infT = std::numeric_limits<double>::infinity();
+        const bool hasContextMask = !ignoredMask.empty();
+        const bool hasExtraIgnore = !extraIgnorePaths.empty();
+
+        for (size_t i = 0; i < instances.size(); ++i) {
+            if (hasContextMask && ignoredMask[i]) {
+                continue;
+            }
+            const MeshInstance& inst = instances[i];
+            if (hasExtraIgnore && IsInstanceIgnored(inst, extraIgnorePaths)) {
+                continue;
+            }
+            double enterT = 0.0;
+            if (IntersectRayRangeD(preRay, inst.worldBounds, infT, enterT)) {
+                candidates.push_back(Candidate{ i, enterT });
+            }
+        }
+
+        if (candidates.empty()) {
+            return false;
+        }
+
+        if (candidates.size() > 1) {
+            std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+                if (a.enterT != b.enterT) {
+                    return a.enterT < b.enterT;
+                }
+                return a.instanceArrayIndex < b.instanceArrayIndex;
+            });
+        }
+
+        struct InstanceHit
+        {
+            double t = std::numeric_limits<double>::infinity();
+            GfVec3f localNormal{ 0.0f, 0.0f, 0.0f };
+            size_t instanceArrayIndex = 0;
+            bool hit = false;
+        };
+
+        auto isBetter = [](const InstanceHit& a, const InstanceHit& b) {
+            if (!a.hit) return false;
+            if (!b.hit) return true;
+            if (a.t != b.t) return a.t < b.t;
+            return a.instanceArrayIndex < b.instanceArrayIndex;
+        };
+
+        InstanceHit best;
+        if (candidates.size() == 1) {
+            const size_t instIdx = candidates[0].instanceArrayIndex;
+            const MeshInstance& inst = instances[instIdx];
+            const CachedTriangleMesh& mesh = meshes[inst.meshIndex];
+            const GfVec3d localOriginD = inst.worldToLocal.Transform(rayOrigin);
+            const GfVec3d localDirD = inst.worldToLocal.TransformDir(rayDir);
+            if (IntersectRayRangeF(localOriginD, localDirD, mesh.localBounds, infT)) {
+                const GfVec3f localOrigin(localOriginD);
+                const GfVec3f localDir(localDirD);
+                const size_t triCount = mesh.triangleIndices.size() / 3;
+                constexpr size_t kParallelTriThreshold = 8192;
+                TriangleHit triHit;
+                if (triCount >= kParallelTriThreshold) {
+                    std::atomic<double> sharedBestT(infT);
+                    triHit = WorkParallelReduceN(
+                        TriangleHit{},
+                        triCount,
+                        [&](size_t begin, size_t end, const TriangleHit& init) {
+                            const double limit = std::min(init.t, sharedBestT.load(std::memory_order_relaxed));
+                            TriangleHit local = IntersectMeshTrianglesRange(mesh, localOrigin, localDir, begin, end, limit);
+                            if (local.hit) {
+                                double prev = sharedBestT.load(std::memory_order_relaxed);
+                                while (local.t < prev && !sharedBestT.compare_exchange_weak(prev, local.t, std::memory_order_relaxed)) {
+                                }
+                            }
+                            return (local.hit && (!init.hit || local.t < init.t)) ? local : init;
+                        },
+                        [](const TriangleHit& a, const TriangleHit& b) {
+                            if (!a.hit) return b;
+                            if (!b.hit) return a;
+                            return a.t <= b.t ? a : b;
+                        },
+                        2048);
+                }
+                else {
+                    triHit = IntersectMeshTrianglesRange(mesh, localOrigin, localDir, 0, triCount, infT);
+                }
+                if (triHit.hit) {
+                    best.hit = true;
+                    best.t = triHit.t;
+                    best.localNormal = triHit.localNormal;
+                    best.instanceArrayIndex = instIdx;
+                }
+            }
+        }
+        else {
+            // 候補 Mesh 毎に並列で交差判定し、最短距離を atomic で共有して奥の候補を枝刈りする。
+            std::atomic<double> sharedBestT(infT);
+            best = WorkParallelReduceN(
+                InstanceHit{},
+                candidates.size(),
+                [&](size_t begin, size_t end, const InstanceHit& init) {
+                    InstanceHit localBest = init;
+                    for (size_t c = begin; c < end; ++c) {
+                        const Candidate& cand = candidates[c];
+                        const double currentLimit = std::min(
+                            localBest.t,
+                            sharedBestT.load(std::memory_order_relaxed));
+                        if (cand.enterT > currentLimit) {
+                            continue;
+                        }
+
+                        const MeshInstance& inst = instances[cand.instanceArrayIndex];
+                        const CachedTriangleMesh& mesh = meshes[inst.meshIndex];
+                        const GfVec3d localOriginD = inst.worldToLocal.Transform(rayOrigin);
+                        const GfVec3d localDirD = inst.worldToLocal.TransformDir(rayDir);
+                        if (!IntersectRayRangeF(localOriginD, localDirD, mesh.localBounds, currentLimit)) {
+                            continue;
+                        }
+
+                        const GfVec3f localOrigin(localOriginD);
+                        const GfVec3f localDir(localDirD);
+                        const size_t triCount = mesh.triangleIndices.size() / 3;
+                        const TriangleHit triHit = IntersectMeshTrianglesRange(
+                            mesh, localOrigin, localDir, 0, triCount, currentLimit);
+                        if (triHit.hit) {
+                            InstanceHit candidateHit;
+                            candidateHit.hit = true;
+                            candidateHit.t = triHit.t;
+                            candidateHit.localNormal = triHit.localNormal;
+                            candidateHit.instanceArrayIndex = cand.instanceArrayIndex;
+                            if (isBetter(candidateHit, localBest)) {
+                                localBest = candidateHit;
+                                double prev = sharedBestT.load(std::memory_order_relaxed);
+                                while (localBest.t < prev && !sharedBestT.compare_exchange_weak(prev, localBest.t, std::memory_order_relaxed)) {
+                                }
+                            }
+                        }
+                    }
+                    return localBest;
+                },
+                [&](const InstanceHit& a, const InstanceHit& b) {
+                    return isBetter(a, b) ? a : b;
+                },
+                1);
+        }
+
+        if (!best.hit) {
+            return false;
+        }
+
+        const MeshInstance& hitInst = instances[best.instanceArrayIndex];
+        const CachedTriangleMesh& hitMesh = meshes[hitInst.meshIndex];
+        GfVec3d localNormal = GfVec3d(best.localNormal);
+        if (hitMesh.isLeftHanded) {
             localNormal = -localNormal;
         }
-        GfVec3d worldNormal = bestWorldToLocal.GetTranspose().TransformDir(localNormal);
+        GfVec3d worldNormal = hitInst.normalMatrix.TransformDir(localNormal);
         worldNormal.Normalize();
 
-        dst.position = GfVec3f(ray.GetPoint(bestT));
+        dst.position = GfVec3f(ray.GetPoint(best.t));
         dst.normal = GfVec3f(worldNormal);
-        dst.distance = static_cast<float>(bestT);
-        dst.primPath = bestPrimPath;
-        dst.instancerPath = bestInstancerPath;
-        dst.instanceIndex = bestInstanceIndex;
+        dst.distance = static_cast<float>(best.t);
+        dst.primPath = hitInst.primPath;
+        dst.instancerPath = hitInst.instancerPath;
+        dst.instanceIndex = hitInst.instanceIndex;
         return true;
     }
 
 private:
     static constexpr int kMaxInstancerDepth = 16;
 
-    const CachedTriangleMesh& GetOrBuildMesh(const UsdGeomMesh& mesh, const SdfPath& cacheKey)
+    struct BuilderState
     {
-        auto [it, inserted] = meshCache.try_emplace(cacheKey);
-        if (!inserted) {
-            return *it->second;
+        BuilderState(const UsdStage& stage, UsdTimeCode time, std::span<const SdfPath> ignorePaths, std::vector<MeshInstance>& instances)
+            : stage(stage)
+            , time(time)
+            , ignorePaths(ignorePaths)
+            , xformCache(time)
+            , instances(instances)
+        {
         }
 
-        it->second = std::make_unique<CachedTriangleMesh>();
-        CachedTriangleMesh& cached = *it->second;
-
-        VtIntArray counts;
-        VtIntArray indices;
-        if (!mesh.GetPointsAttr().Get(&cached.points, time) ||
-            !mesh.GetFaceVertexCountsAttr().Get(&counts, time) ||
-            !mesh.GetFaceVertexIndicesAttr().Get(&indices, time) ||
-            cached.points.empty() || counts.empty() || indices.empty()) {
-            return cached;
+        size_t RegisterMesh(const UsdGeomMesh& mesh, const SdfPath& cacheKey)
+        {
+            auto [it, inserted] = meshIndexByKey.try_emplace(cacheKey, sourceMeshes.size());
+            if (inserted) {
+                sourceMeshes.push_back(mesh);
+            }
+            return it->second;
         }
 
-        VtIntArray holes;
-        mesh.GetHoleIndicesAttr().Get(&holes, time);
-        std::unordered_set<int> holeSet;
-        if (!holes.empty()) {
-            holeSet.reserve(holes.size());
-            for (int face : holes) {
-                if (face >= 0 && static_cast<size_t>(face) < counts.size()) {
-                    holeSet.insert(face);
+        const CachedPrototype& GetOrBuildPrototype(const SdfPath& protoPath)
+        {
+            auto [it, inserted] = prototypeCache.try_emplace(protoPath);
+            if (!inserted) {
+                return *it->second;
+            }
+
+            it->second = std::make_unique<CachedPrototype>();
+            CachedPrototype& proto = *it->second;
+
+            const UsdPrim protoRoot = stage.GetPrimAtPath(protoPath);
+            if (!protoRoot || !protoRoot.IsActive()) {
+                return proto;
+            }
+
+            const auto predicate = UsdTraverseInstanceProxies(UsdPrimIsActive && UsdPrimIsDefined && UsdPrimIsLoaded);
+            UsdPrimRange range(protoRoot, predicate);
+            for (auto iter = range.begin(); iter != range.end(); ++iter) {
+                const UsdPrim& prim = *iter;
+                if (IsPathIgnored(prim.GetPath(), ignorePaths) || IsPrimLocallyInvisible(prim, time)) {
+                    iter.PruneChildren();
+                    continue;
+                }
+
+                GfMatrix4d relativeTransform(1.0);
+                bool resetsXformStack = false;
+                if (prim != protoRoot) {
+                    relativeTransform = xformCache.ComputeRelativeTransform(prim, protoRoot, &resetsXformStack);
+                }
+
+                if (const UsdGeomPointInstancer nestedInstancer{ prim }) {
+                    iter.PruneChildren();
+                    proto.nestedInstancers.push_back(PrototypeInstancerEntry{
+                        nestedInstancer,
+                        relativeTransform,
+                        resetsXformStack
+                    });
+                }
+                else if (const UsdGeomMesh mesh{ prim }) {
+                    proto.meshes.push_back(PrototypeMeshEntry{
+                        prim.GetPath(),
+                        RegisterMesh(mesh, ResolveMeshCacheKey(prim)),
+                        relativeTransform,
+                        resetsXformStack
+                    });
                 }
             }
-        }
-
-        TfToken orientation;
-        if (mesh.GetOrientationAttr().Get(&orientation, time) && orientation == UsdGeomTokens->leftHanded) {
-            cached.isLeftHanded = true;
-        }
-
-        size_t estimatedTriangles = 0;
-        for (size_t face = 0; face < counts.size(); ++face) {
-            const int count = counts[face];
-            if (count >= 3 && !holeSet.contains(static_cast<int>(face))) {
-                estimatedTriangles += static_cast<size_t>(count - 2);
-            }
-        }
-        cached.triangleIndices.reserve(estimatedTriangles * 3);
-
-        const int pointCount = static_cast<int>(cached.points.size());
-        size_t offset = 0;
-        for (size_t face = 0; face < counts.size(); ++face) {
-            const int count = counts[face];
-            if (count <= 0 || static_cast<size_t>(count) > indices.size() - offset) {
-                break;
-            }
-
-            if (count >= 3 && !holeSet.contains(static_cast<int>(face))) {
-                const std::span<const int> faceIndices(indices.data() + offset, static_cast<size_t>(count));
-                bool faceValid = true;
-                for (int idx : faceIndices) {
-                    if (idx < 0 || idx >= pointCount) {
-                        faceValid = false;
-                        break;
-                    }
-                }
-                if (faceValid) {
-                    if (count == 3) {
-                        cached.triangleIndices.push_back(faceIndices[0]);
-                        cached.triangleIndices.push_back(faceIndices[1]);
-                        cached.triangleIndices.push_back(faceIndices[2]);
-                    }
-                    else if (triangulator.SimpleTriangulate(faceIndices)) {
-                        for (int localIdx : triangulator.GetResult()) {
-                            cached.triangleIndices.push_back(faceIndices[localIdx]);
-                        }
-                    }
-                }
-            }
-
-            offset += static_cast<size_t>(count);
-        }
-
-        if (!cached.triangleIndices.empty()) {
-            cached.localBounds = FastBounds(cached.points);
-            cached.valid = !cached.localBounds.IsEmpty();
-        }
-        return cached;
-    }
-
-    const CachedPrototype& GetOrBuildPrototype(const SdfPath& protoPath)
-    {
-        auto [it, inserted] = prototypeCache.try_emplace(protoPath);
-        if (!inserted) {
-            return *it->second;
-        }
-
-        it->second = std::make_unique<CachedPrototype>();
-        CachedPrototype& proto = *it->second;
-
-        const UsdPrim protoRoot = stage.GetPrimAtPath(protoPath);
-        if (!protoRoot || !protoRoot.IsActive()) {
             return proto;
         }
 
-        const auto predicate = UsdTraverseInstanceProxies(UsdPrimIsActive && UsdPrimIsDefined && UsdPrimIsLoaded);
-        UsdPrimRange range(protoRoot, predicate);
-        for (auto iter = range.begin(); iter != range.end(); ++iter) {
-            const UsdPrim& prim = *iter;
-            if (IsPrimLocallyInvisible(prim, time)) {
-                iter.PruneChildren();
-                continue;
+        void CollectPointInstancer(
+            const UsdGeomPointInstancer& instancer,
+            const GfMatrix4d& instancerToWorld,
+            std::vector<SdfPath>& ancestorStack,
+            int depth)
+        {
+            if (depth > kMaxInstancerDepth) {
+                return;
             }
 
-            GfMatrix4d relativeTransform(1.0);
-            bool resetsXformStack = false;
-            if (prim != protoRoot) {
-                relativeTransform = xformCache.ComputeRelativeTransform(prim, protoRoot, &resetsXformStack);
+            SdfPathVector protoPaths;
+            if (!instancer.GetPrototypesRel().GetTargets(&protoPaths) || protoPaths.empty()) {
+                return;
             }
 
-            if (const UsdGeomPointInstancer nestedInstancer{ prim }) {
-                iter.PruneChildren();
-                proto.nestedInstancers.push_back(PrototypeInstancerEntry{
-                    nestedInstancer,
-                    relativeTransform,
-                    resetsXformStack
-                });
-            }
-            else if (const UsdGeomMesh mesh{ prim }) {
-                proto.meshes.push_back(PrototypeMeshEntry{
-                    prim.GetPath(),
-                    ResolveMeshCacheKey(prim),
-                    mesh,
-                    relativeTransform,
-                    resetsXformStack
-                });
-            }
-        }
-        return proto;
-    }
-
-    void TestPointInstancer(const UsdGeomPointInstancer& instancer, const GfMatrix4d& instancerToWorld, int depth)
-    {
-        if (depth > kMaxInstancerDepth) {
-            return;
-        }
-
-        SdfPathVector protoPaths;
-        if (!instancer.GetPrototypesRel().GetTargets(&protoPaths) || protoPaths.empty()) {
-            return;
-        }
-
-        VtIntArray protoIndices;
-        if (!instancer.GetProtoIndicesAttr().Get(&protoIndices, time) || protoIndices.empty()) {
-            return;
-        }
-
-        VtArray<GfMatrix4d> instanceXforms;
-        if (!instancer.ComputeInstanceTransformsAtTime(
-                &instanceXforms, time, time,
-                UsdGeomPointInstancer::IncludeProtoXform,
-                UsdGeomPointInstancer::IgnoreMask)) {
-            return;
-        }
-
-        const std::vector<bool> mask = instancer.ComputeMaskAtTime(time);
-        const size_t instanceCount = std::min(protoIndices.size(), instanceXforms.size());
-        const SdfPath instancerPath = instancer.GetPath();
-
-        for (size_t i = 0; i < instanceCount; ++i) {
-            if (!mask.empty() && i < mask.size() && !mask[i]) {
-                continue;
+            VtIntArray protoIndices;
+            if (!instancer.GetProtoIndicesAttr().Get(&protoIndices, time) || protoIndices.empty()) {
+                return;
             }
 
-            const int protoIndex = protoIndices[i];
-            if (protoIndex < 0 || static_cast<size_t>(protoIndex) >= protoPaths.size()) {
-                continue;
+            VtArray<GfMatrix4d> instanceXforms;
+            if (!instancer.ComputeInstanceTransformsAtTime(
+                    &instanceXforms, time, time,
+                    UsdGeomPointInstancer::IncludeProtoXform,
+                    UsdGeomPointInstancer::IgnoreMask)) {
+                return;
             }
 
-            const CachedPrototype& proto = GetOrBuildPrototype(protoPaths[protoIndex]);
-            if (proto.meshes.empty() && proto.nestedInstancers.empty()) {
-                continue;
-            }
+            const std::vector<bool> mask = instancer.ComputeMaskAtTime(time);
+            const size_t instanceCount = std::min(protoIndices.size(), instanceXforms.size());
+            const SdfPath instancerPath = instancer.GetPath();
 
-            const GfMatrix4d instanceToWorld = instanceXforms[i] * instancerToWorld;
-            const int instanceIndex = static_cast<int>(i);
+            for (size_t i = 0; i < instanceCount; ++i) {
+                if (!mask.empty() && i < mask.size() && !mask[i]) {
+                    continue;
+                }
 
-            for (const PrototypeMeshEntry& entry : proto.meshes) {
-                const GfMatrix4d meshToWorld = entry.resetsXformStack
-                    ? entry.relativeTransform
-                    : entry.relativeTransform * instanceToWorld;
-                TestMesh(entry.mesh, entry.primPath, entry.cacheKey, meshToWorld, instancerPath, instanceIndex);
-            }
+                const int protoIndex = protoIndices[i];
+                if (protoIndex < 0 || static_cast<size_t>(protoIndex) >= protoPaths.size()) {
+                    continue;
+                }
 
-            if (depth < kMaxInstancerDepth) {
-                for (const PrototypeInstancerEntry& nested : proto.nestedInstancers) {
-                    const GfMatrix4d nestedToWorld = nested.resetsXformStack
-                        ? nested.relativeTransform
-                        : nested.relativeTransform * instanceToWorld;
-                    TestPointInstancer(nested.instancer, nestedToWorld, depth + 1);
+                const CachedPrototype& proto = GetOrBuildPrototype(protoPaths[protoIndex]);
+                if (proto.meshes.empty() && proto.nestedInstancers.empty()) {
+                    continue;
+                }
+
+                const GfMatrix4d instanceToWorld = instanceXforms[i] * instancerToWorld;
+                const int instanceIndex = static_cast<int>(i);
+
+                for (const PrototypeMeshEntry& entry : proto.meshes) {
+                    MeshInstance inst;
+                    inst.meshIndex = entry.meshIndex;
+                    inst.meshToWorld = entry.resetsXformStack
+                        ? entry.relativeTransform
+                        : entry.relativeTransform * instanceToWorld;
+                    inst.primPath = entry.primPath;
+                    inst.instancerPath = instancerPath;
+                    inst.ancestorInstancerPaths = ancestorStack;
+                    inst.instanceIndex = instanceIndex;
+                    instances.push_back(std::move(inst));
+                }
+
+                if (depth < kMaxInstancerDepth && !proto.nestedInstancers.empty()) {
+                    ancestorStack.push_back(instancerPath);
+                    for (const PrototypeInstancerEntry& nested : proto.nestedInstancers) {
+                        const GfMatrix4d nestedToWorld = nested.resetsXformStack
+                            ? nested.relativeTransform
+                            : nested.relativeTransform * instanceToWorld;
+                        CollectPointInstancer(nested.instancer, nestedToWorld, ancestorStack, depth + 1);
+                    }
+                    ancestorStack.pop_back();
                 }
             }
         }
-    }
 
-    void TestMesh(
-        const UsdGeomMesh& mesh,
-        const SdfPath& primPath,
-        const SdfPath& cacheKey,
-        const GfMatrix4d& meshToWorld,
-        const SdfPath& instancerPath,
-        int instanceIndex)
-    {
-        const CachedTriangleMesh& cached = GetOrBuildMesh(mesh, cacheKey);
-        if (!cached.valid) {
-            return;
-        }
+        const UsdStage& stage;
+        UsdTimeCode time;
+        std::span<const SdfPath> ignorePaths;
+        UsdGeomXformCache xformCache;
+        std::vector<MeshInstance>& instances;
+        std::vector<UsdGeomMesh> sourceMeshes;
+        std::unordered_map<SdfPath, size_t, SdfPath::Hash> meshIndexByKey;
+        std::unordered_map<SdfPath, std::unique_ptr<CachedPrototype>, SdfPath::Hash> prototypeCache;
+    };
 
-        double det = 0.0;
-        const GfMatrix4d worldToLocal = meshToWorld.GetInverse(&det);
-        if (!std::isfinite(det) || std::abs(det) <= 1e-18) {
-            return;
-        }
-
-        const GfVec3d localOriginD = worldToLocal.Transform(rayOrigin);
-        const GfVec3d localDirD = worldToLocal.TransformDir(rayDir);
-        if (!IntersectRayRange(localOriginD, localDirD, cached.localBounds, bestT)) {
-            return;
-        }
-
-        const GfVec3f localOrigin(localOriginD);
-        const GfVec3f localDir(localDirD);
-        const GfVec3f* points = cached.points.cdata();
-        const int* triIndices = cached.triangleIndices.data();
-        const size_t indexCount = cached.triangleIndices.size();
-
-        constexpr float kDetEps = 1e-12f;
-        constexpr float kBaryEps = 1e-6f;
-
-        bool hitThisMesh = false;
-        GfVec3f localHitNormal(0.0f);
-
-        for (size_t i = 0; i < indexCount; i += 3) {
-            const GfVec3f& v0 = points[triIndices[i]];
-            const GfVec3f& v1 = points[triIndices[i + 1]];
-            const GfVec3f& v2 = points[triIndices[i + 2]];
-
-            const GfVec3f e1 = v1 - v0;
-            const GfVec3f e2 = v2 - v0;
-            const GfVec3f pvec = GfCross(localDir, e2);
-            const float triDet = GfDot(e1, pvec);
-            if (std::abs(triDet) < kDetEps) {
-                continue;
-            }
-
-            const float invDet = 1.0f / triDet;
-            const GfVec3f tvec = localOrigin - v0;
-            const float u = GfDot(tvec, pvec) * invDet;
-            if (u < -kBaryEps || u > 1.0f + kBaryEps) {
-                continue;
-            }
-
-            const GfVec3f qvec = GfCross(tvec, e1);
-            const float v = GfDot(localDir, qvec) * invDet;
-            if (v < -kBaryEps || u + v > 1.0f + kBaryEps) {
-                continue;
-            }
-
-            const float t = GfDot(e2, qvec) * invDet;
-            if (t >= 0.0f && static_cast<double>(t) < bestT) {
-                bestT = static_cast<double>(t);
-                localHitNormal = GfCross(e1, e2);
-                hitThisMesh = true;
-            }
-        }
-
-        if (hitThisMesh) {
-            hasHit = true;
-            bestLocalNormal = localHitNormal;
-            bestWorldToLocal = worldToLocal;
-            bestIsLeftHanded = cached.isLeftHanded;
-            bestPrimPath = primPath;
-            bestInstancerPath = instancerPath;
-            bestInstanceIndex = instanceIndex;
-        }
-    }
-
-    const UsdStage& stage;
-    const GfRay& ray;
-    GfVec3d rayOrigin;
-    GfVec3d rayDir;
-    UsdTimeCode time;
-    UsdGeomXformCache xformCache;
-    Triangulator triangulator;
-    std::unordered_map<SdfPath, std::unique_ptr<CachedTriangleMesh>, SdfPath::Hash> meshCache;
-    std::unordered_map<SdfPath, std::unique_ptr<CachedPrototype>, SdfPath::Hash> prototypeCache;
-
-    bool hasHit = false;
-    double bestT = std::numeric_limits<double>::infinity();
-    GfVec3f bestLocalNormal{ 0.0f, 0.0f, 0.0f };
-    GfMatrix4d bestWorldToLocal{ 1.0 };
-    bool bestIsLeftHanded = false;
-    SdfPath bestPrimPath;
-    SdfPath bestInstancerPath;
-    int bestInstanceIndex = -1;
+    std::vector<CachedTriangleMesh> meshes;
+    std::vector<MeshInstance> instances;
+    std::vector<uint8_t> ignoredMask;
 };
 
 } // namespace
 
-bool RaycastMesh(const UsdStage& stage, const GfRay& ray, RaycastHit& dst, UsdTimeCode time)
+IRaycastContextPtr CreateRaycastContext(
+    const UsdStage& stage,
+    UsdTimeCode time,
+    std::span<const SdfPath> ignorePaths)
 {
-    StageMeshRaycaster raycaster(stage, ray, time);
-    return raycaster.Run(dst);
+    auto context = std::make_shared<RaycastContext>();
+    context->Build(stage, time, ignorePaths);
+    return context;
+}
+
+bool RaycastMesh(
+    const UsdStage& stage,
+    const GfRay& ray,
+    RaycastHit& dst,
+    UsdTimeCode time,
+    std::span<const SdfPath> ignorePaths)
+{
+    const IRaycastContextPtr context = CreateRaycastContext(stage, time, ignorePaths);
+    return context ? context->Raycast(ray, dst) : false;
 }

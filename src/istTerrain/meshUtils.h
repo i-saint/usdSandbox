@@ -186,7 +186,35 @@ struct RaycastHit
     int instanceIndex = -1;
 };
 
-// Stage 上の Mesh (PointInstancer 内および instanceable な Mesh を含む) に対してレイキャストを行う。
-// 交差した場合は最も近い交点の情報を dst に格納して true を返す。
-// dst.distance は ray.GetPoint(dst.distance) == dst.position となるパラメトリック距離。
-bool RaycastMesh(const UsdStage& stage, const GfRay& ray, RaycastHit& dst, UsdTimeCode time = UsdTimeCode::Default());
+class IRaycastContext
+{
+public:
+    virtual ~IRaycastContext() = default;
+
+    // 指定した prim (およびその子孫) をレイキャスト対象から除外する。
+    // 空 span を渡すと除外設定を解除する。
+    virtual void SetIgnorePrims(std::span<const SdfPath> ignorePaths) = 0;
+
+    // 構築済みコンテキストに対してレイキャストを行う。
+    // 交差した場合は最も近い交点の情報を dst に格納して true を返す。
+    // dst.distance は ray.GetPoint(dst.distance) == dst.position となるパラメトリック距離。
+    virtual bool Raycast(const GfRay& ray, RaycastHit& dst) const = 0;
+    virtual bool Raycast(const GfRay& ray, RaycastHit& dst, std::span<const SdfPath> ignorePaths) const = 0;
+};
+using IRaycastContextPtr = std::shared_ptr<IRaycastContext>;
+
+// Stage 上の Mesh (PointInstancer 内および instanceable な Mesh を含む) からレイキャスト用コンテキストを構築する。
+// ignorePaths に指定された prim (およびその子孫) は構築対象から除外される。
+IRaycastContextPtr CreateRaycastContext(
+    const UsdStage& stage,
+    UsdTimeCode time = UsdTimeCode::Default(),
+    std::span<const SdfPath> ignorePaths = {});
+
+// Stage 上の Mesh (PointInstancer 内および instanceable な Mesh を含む) に対して単発でレイキャストを行う。
+// 連続してレイキャストを行う場合は CreateRaycastContext() でコンテキストを保持して使うこと。
+bool RaycastMesh(
+    const UsdStage& stage,
+    const GfRay& ray,
+    RaycastHit& dst,
+    UsdTimeCode time = UsdTimeCode::Default(),
+    std::span<const SdfPath> ignorePaths = {});
