@@ -24,6 +24,14 @@
 #include <pxr/usd/usdGeom/imageable.h>
 #include <pxr/usd/usdGeom/pointInstancer.h>
 #include <pxr/usd/usdGeom/xformCache.h>
+#include <pxr/usd/usdSkel/animQuery.h>
+#include <pxr/usd/usdSkel/binding.h>
+#include <pxr/usd/usdSkel/bindingAPI.h>
+#include <pxr/usd/usdSkel/blendShapeQuery.h>
+#include <pxr/usd/usdSkel/cache.h>
+#include <pxr/usd/usdSkel/root.h>
+#include <pxr/usd/usdSkel/skeletonQuery.h>
+#include <pxr/usd/usdSkel/skinningQuery.h>
 #pragma warning(pop)
 
 using float2 = GfVec2f;
@@ -1818,22 +1826,53 @@ enum class MeshTopologyKind : uint8_t
 };
 
 // USD の VtArray (COW 共有参照) のみを保持し、三角形配列や SIMD パケットは事前確保しない。
+// スキニング／ブレンドシェイプ対象の Mesh のみデフォーム後の points をキャッシュする。
 struct CachedMesh
 {
     VtArray<GfVec3f> points;
     VtIntArray faceVertexCounts;
     VtIntArray faceVertexIndices;
     std::vector<uint8_t> holeMask; // 穴がある Mesh のみ face 数分確保する
+    GfMatrix4d rigidSkinTransform{ 1.0 };
     GfRange3f localBounds;
     MeshTopologyKind topology = MeshTopologyKind::General;
     bool isLeftHanded = false;
+    bool isSkinnedToSkeletonSpace = false;
+    bool hasRigidSkinTransform = false;
     bool valid = false;
+};
+
+struct SkeletonSkinningData
+{
+    UsdSkelSkeletonQuery skelQuery;
+    VtMatrix4dArray skinningXforms;
+    VtFloatArray animBlendShapeWeights;
+    bool hasSkinningXforms = false;
+    bool hasBlendShapeWeights = false;
+};
+
+struct MeshSkinningBinding
+{
+    UsdSkelSkinningQuery skinningQuery;
+    size_t skeletonIndex = 0;
+    SdfPath skeletonPath;
+    bool hasJointInfluences = false;
+    bool isRigid = false;
+    bool hasBlendShapes = false;
+};
+
+struct SourceMeshEntry
+{
+    UsdGeomMesh mesh;
+    MeshSkinningBinding skinning;
+    bool hasSkinning = false;
 };
 
 struct MeshInstance
 {
     size_t meshIndex = 0;
     GfMatrix4d meshToWorld{ 1.0 };
+    GfMatrix4d skelToWorld{ 1.0 };
     GfMatrix4d worldToLocal{ 1.0 };
     GfMatrix4d normalMatrix{ 1.0 };
     GfRange3d worldBounds;
@@ -1841,6 +1880,7 @@ struct MeshInstance
     SdfPath instancerPath;
     std::vector<SdfPath> ancestorInstancerPaths;
     int instanceIndex = -1;
+    bool hasSkelToWorld = false;
     bool valid = false;
 };
 
@@ -1849,7 +1889,10 @@ struct PrototypeMeshEntry
     SdfPath primPath;
     size_t meshIndex = 0;
     GfMatrix4d relativeTransform{ 1.0 };
+    GfMatrix4d skelRelativeTransform{ 1.0 };
     bool resetsXformStack = false;
+    bool hasSkelTransform = false;
+    bool skelResetsXformStack = false;
 };
 
 struct PrototypeInstancerEntry
@@ -2081,8 +2124,57 @@ static void ForEachSimpleTriangle(const int* faceIndices, int count, EmitFn&& em
     }
 }
 
-static void BuildCachedMesh(const UsdGeomMesh& mesh, UsdTimeCode time, CachedMesh& cached)
+static void ApplyBlendShapesIfNeeded(
+    const MeshSkinningBinding& skinning,
+    const SkeletonSkinningData& skelData,
+    VtArray<GfVec3f>& points)
 {
+    if (!skinning.hasBlendShapes || !skelData.hasBlendShapeWeights || skelData.animBlendShapeWeights.empty()) {
+        return;
+    }
+
+    const UsdSkelBlendShapeQuery blendShapeQuery(UsdSkelBindingAPI(skinning.skinningQuery.GetPrim()));
+    if (!blendShapeQuery.IsValid()) {
+        return;
+    }
+
+    VtFloatArray weights;
+    if (const UsdSkelAnimMapperRefPtr& mapper = skinning.skinningQuery.GetBlendShapeMapper()) {
+        const float defaultWeight = 0.0f;
+        if (!mapper->Remap(skelData.animBlendShapeWeights, &weights, 1, &defaultWeight)) {
+            return;
+        }
+    }
+    else {
+        weights = skelData.animBlendShapeWeights;
+    }
+
+    VtFloatArray subShapeWeights;
+    VtUIntArray blendShapeIndices;
+    VtUIntArray subShapeIndices;
+    if (!blendShapeQuery.ComputeSubShapeWeights(weights, &subShapeWeights, &blendShapeIndices, &subShapeIndices) ||
+        subShapeWeights.empty()) {
+        return;
+    }
+
+    const std::vector<VtIntArray> pointIndices = blendShapeQuery.ComputeBlendShapePointIndices();
+    const std::vector<VtVec3fArray> pointOffsets = blendShapeQuery.ComputeSubShapePointOffsets();
+    blendShapeQuery.ComputeDeformedPoints(
+        subShapeWeights,
+        blendShapeIndices,
+        subShapeIndices,
+        pointIndices,
+        pointOffsets,
+        TfSpan<GfVec3f>(points.data(), points.size()));
+}
+
+static void BuildCachedMesh(
+    const SourceMeshEntry& entry,
+    const std::vector<SkeletonSkinningData>& skeletons,
+    UsdTimeCode time,
+    CachedMesh& cached)
+{
+    const UsdGeomMesh& mesh = entry.mesh;
     if (!mesh.GetPointsAttr().Get(&cached.points, time) ||
         !mesh.GetFaceVertexCountsAttr().Get(&cached.faceVertexCounts, time) ||
         !mesh.GetFaceVertexIndicesAttr().Get(&cached.faceVertexIndices, time) ||
@@ -2173,6 +2265,25 @@ static void BuildCachedMesh(const UsdGeomMesh& mesh, UsdTimeCode time, CachedMes
     }
     else {
         cached.topology = MeshTopologyKind::General;
+    }
+
+    if (entry.hasSkinning && entry.skinning.skeletonIndex < skeletons.size()) {
+        const SkeletonSkinningData& skelData = skeletons[entry.skinning.skeletonIndex];
+        ApplyBlendShapesIfNeeded(entry.skinning, skelData, cached.points);
+
+        if (entry.skinning.hasJointInfluences && skelData.hasSkinningXforms) {
+            if (entry.skinning.isRigid) {
+                // Rigid スキニングは頂点コピー不要で行列合成のみで評価できる。
+                GfMatrix4d rigidXform(1.0);
+                if (entry.skinning.skinningQuery.ComputeSkinnedTransform(skelData.skinningXforms, &rigidXform, time)) {
+                    cached.rigidSkinTransform = rigidXform;
+                    cached.hasRigidSkinTransform = true;
+                }
+            }
+            else if (entry.skinning.skinningQuery.ComputeSkinnedPoints(skelData.skinningXforms, &cached.points, time)) {
+                cached.isSkinnedToSkeletonSpace = true;
+            }
+        }
     }
 
     cached.localBounds = FastBounds(cached.points);
@@ -2587,23 +2698,17 @@ static TriangleHit IntersectMeshFacesAVX2(
     const PrecomputedRay& preRay,
     const std::vector<MeshInstance>& instances,
     const std::vector<uint8_t>& ignoredMask,
-    std::span<const SdfPath> extraIgnorePaths,
     std::vector<RaycastCandidate>& outCandidates)
 {
     const double infT = std::numeric_limits<double>::infinity();
     const bool hasContextMask = !ignoredMask.empty();
-    const bool hasExtraIgnore = !extraIgnorePaths.empty();
 
     for (size_t i = 0; i < instances.size(); ++i) {
         if (hasContextMask && ignoredMask[i]) {
             continue;
         }
-        const MeshInstance& inst = instances[i];
-        if (hasExtraIgnore && IsInstanceIgnored(inst, extraIgnorePaths)) {
-            continue;
-        }
         double enterT = 0.0;
-        if (IntersectRayRangeD(preRay, inst.worldBounds, infT, enterT)) {
+        if (IntersectRayRangeD(preRay, instances[i].worldBounds, infT, enterT)) {
             outCandidates.push_back(RaycastCandidate{ i, enterT });
         }
     }
@@ -2612,10 +2717,9 @@ static TriangleHit IntersectMeshFacesAVX2(
 // Requires AVX2. 4 インスタンス同時にワールド AABB スラブ判定を行う。
 static void CollectCandidatesAVX2(
     const PrecomputedRay& preRay,
-    const std::vector<MeshInstance>& instances,
+    size_t instanceCount,
     const std::vector<BoundsPacket4>& boundsPackets,
     const std::vector<uint8_t>& ignoredMask,
-    std::span<const SdfPath> extraIgnorePaths,
     std::vector<RaycastCandidate>& outCandidates)
 {
     if (boundsPackets.empty()) {
@@ -2633,8 +2737,6 @@ static void CollectCandidatesAVX2(
     const __m256d allTrue = _mm256_cmp_pd(zero, zero, _CMP_EQ_OQ);
 
     const bool hasContextMask = !ignoredMask.empty();
-    const bool hasExtraIgnore = !extraIgnorePaths.empty();
-    const size_t instanceCount = instances.size();
     const size_t packetCount = boundsPackets.size();
 
     for (size_t p = 0; p < packetCount; ++p) {
@@ -2645,16 +2747,6 @@ static void CollectCandidatesAVX2(
         if (hasContextMask) {
             for (size_t lane = 0; lane < laneCount; ++lane) {
                 if (ignoredMask[baseIdx + lane]) {
-                    activeMask &= ~(1 << lane);
-                }
-            }
-        }
-        if (activeMask == 0) {
-            continue;
-        }
-        if (hasExtraIgnore) {
-            for (size_t lane = 0; lane < laneCount; ++lane) {
-                if ((activeMask & (1 << lane)) && IsInstanceIgnored(instances[baseIdx + lane], extraIgnorePaths)) {
                     activeMask &= ~(1 << lane);
                 }
             }
@@ -2757,6 +2849,10 @@ public:
                 continue;
             }
 
+            if (const UsdSkelRoot skelRoot{ prim }) {
+                state.EnsureSkelRootPopulated(skelRoot);
+            }
+
             if (const UsdGeomPointInstancer instancer{ prim }) {
                 // PointInstancer の子孫はプロトタイプ定義なので直接の走査対象から除外する。
                 it.PruneChildren();
@@ -2765,25 +2861,50 @@ public:
                 state.CollectPointInstancer(instancer, instancerToWorld, ancestorStack, 0);
             }
             else if (const UsdGeomMesh mesh{ prim }) {
-                const size_t meshIndex = state.RegisterMesh(mesh, ResolveMeshCacheKey(prim));
+                const MeshSkinningBinding* skinning = state.FindSkinningBinding(prim.GetPath());
+                const SdfPath cacheKey = skinning ? prim.GetPath() : ResolveMeshCacheKey(prim);
+                const size_t meshIndex = state.RegisterMesh(mesh, cacheKey, skinning);
                 MeshInstance inst;
                 inst.meshIndex = meshIndex;
                 inst.meshToWorld = state.xformCache.GetLocalToWorldTransform(prim);
+                if (skinning && skinning->hasJointInfluences) {
+                    if (const UsdPrim skelPrim = stage.GetPrimAtPath(skinning->skeletonPath)) {
+                        inst.skelToWorld = state.xformCache.GetLocalToWorldTransform(skelPrim);
+                        inst.hasSkelToWorld = true;
+                    }
+                }
                 inst.primPath = prim.GetPath();
                 instances.push_back(std::move(inst));
             }
         }
 
-        // 各共有 Mesh の VtArray 参照取得・トポロジ検証・ローカル AABB 計算を並列実行する。
+        // 各バインド済み Skeleton のスキニング行列・ブレンドシェイプウェイトを並列計算する。
+        const size_t skeletonCount = state.skeletons.size();
+        if (skeletonCount > 0) {
+            WorkParallelForN(skeletonCount, [&](size_t begin, size_t end) {
+                for (size_t i = begin; i < end; ++i) {
+                    SkeletonSkinningData& skel = state.skeletons[i];
+                    skel.hasSkinningXforms =
+                        skel.skelQuery.ComputeSkinningTransforms(&skel.skinningXforms, time) &&
+                        !skel.skinningXforms.empty();
+                    if (const UsdSkelAnimQuery animQuery = skel.skelQuery.GetAnimQuery()) {
+                        skel.hasBlendShapeWeights =
+                            animQuery.ComputeBlendShapeWeights(&skel.animBlendShapeWeights, time);
+                    }
+                }
+            }, 1);
+        }
+
+        // 各共有 Mesh の VtArray 参照取得・スキニング適用・トポロジ検証・ローカル AABB 計算を並列実行する。
         const size_t meshCount = state.sourceMeshes.size();
         meshes.resize(meshCount);
         WorkParallelForN(meshCount, [&](size_t begin, size_t end) {
             for (size_t i = begin; i < end; ++i) {
-                BuildCachedMesh(state.sourceMeshes[i], time, meshes[i]);
+                BuildCachedMesh(state.sourceMeshes[i], state.skeletons, time, meshes[i]);
             }
         }, 1);
 
-        // 各インスタンスの逆行列・法線変換行列・ワールド AABB を並列計算する。
+        // 各インスタンスの最終ワールド変換・逆行列・法線変換行列・ワールド AABB を並列計算する。
         const size_t instanceCount = instances.size();
         WorkParallelForN(instanceCount, [&](size_t begin, size_t end) {
             for (size_t i = begin; i < end; ++i) {
@@ -2791,6 +2912,14 @@ public:
                 const CachedMesh& mesh = meshes[inst.meshIndex];
                 if (!mesh.valid) {
                     continue;
+                }
+                if (inst.hasSkelToWorld) {
+                    if (mesh.isSkinnedToSkeletonSpace) {
+                        inst.meshToWorld = inst.skelToWorld;
+                    }
+                    else if (mesh.hasRigidSkinTransform) {
+                        inst.meshToWorld = mesh.rigidSkinTransform * inst.skelToWorld;
+                    }
                 }
                 double det = 0.0;
                 inst.worldToLocal = inst.meshToWorld.GetInverse(&det);
@@ -2849,11 +2978,6 @@ public:
 
     bool Raycast(const GfRay& ray, RaycastHit& dst) const override
     {
-        return Raycast(ray, dst, {});
-    }
-
-    bool Raycast(const GfRay& ray, RaycastHit& dst, std::span<const SdfPath> extraIgnorePaths) const override
-    {
         const GfVec3d rayOrigin = ray.GetStartPoint();
         const GfVec3d rayDir = ray.GetDirection();
         if (instances.empty() ||
@@ -2867,7 +2991,7 @@ public:
 
         std::vector<RaycastCandidate> candidates;
         const double infT = std::numeric_limits<double>::infinity();
-        CollectCandidatesAVX2(preRay, instances, worldBoundsPackets, ignoredMask, extraIgnorePaths, candidates);
+        CollectCandidatesAVX2(preRay, instances.size(), worldBoundsPackets, ignoredMask, candidates);
 
         if (candidates.empty()) {
             return false;
@@ -3033,11 +3157,83 @@ private:
         {
         }
 
-        size_t RegisterMesh(const UsdGeomMesh& mesh, const SdfPath& cacheKey)
+        void EnsureSkelRootPopulated(const UsdSkelRoot& skelRoot)
+        {
+            if (!skelRoot) {
+                return;
+            }
+            const SdfPath rootPath = skelRoot.GetPath();
+            if (!populatedSkelRoots.insert(rootPath).second) {
+                return;
+            }
+
+            const auto predicate = UsdTraverseInstanceProxies(UsdPrimIsActive && UsdPrimIsDefined && UsdPrimIsLoaded);
+            skelCache.Populate(skelRoot, predicate);
+
+            std::vector<UsdSkelBinding> bindings;
+            if (!skelCache.ComputeSkelBindings(skelRoot, &bindings, predicate)) {
+                return;
+            }
+
+            for (const UsdSkelBinding& binding : bindings) {
+                const UsdSkelSkeleton& skel = binding.GetSkeleton();
+                const UsdSkelSkeletonQuery skelQuery = skelCache.GetSkelQuery(skel);
+                if (!skelQuery.IsValid()) {
+                    continue;
+                }
+
+                const SdfPath skelPath = skel.GetPath();
+                auto [skelIt, skelInserted] = skeletonIndexByPath.try_emplace(skelPath, skeletons.size());
+                if (skelInserted) {
+                    SkeletonSkinningData data;
+                    data.skelQuery = skelQuery;
+                    skeletons.push_back(std::move(data));
+                }
+                const size_t skelIndex = skelIt->second;
+
+                for (const UsdSkelSkinningQuery& sq : binding.GetSkinningTargets()) {
+                    const UsdPrim& targetPrim = sq.GetPrim();
+                    if (!targetPrim || !targetPrim.IsA<UsdGeomMesh>()) {
+                        continue;
+                    }
+                    const bool hasJoints = sq.HasJointInfluences();
+                    const bool hasBlend = sq.HasBlendShapes();
+                    if (!hasJoints && !hasBlend) {
+                        continue;
+                    }
+
+                    MeshSkinningBinding mb;
+                    mb.skinningQuery = sq;
+                    mb.skeletonIndex = skelIndex;
+                    mb.skeletonPath = skelPath;
+                    mb.hasJointInfluences = hasJoints;
+                    mb.isRigid = hasJoints && sq.IsRigidlyDeformed();
+                    mb.hasBlendShapes = hasBlend;
+                    skinningBindingsByMeshPath[targetPrim.GetPath()] = std::move(mb);
+                }
+            }
+        }
+
+        const MeshSkinningBinding* FindSkinningBinding(const SdfPath& meshPath) const
+        {
+            if (skinningBindingsByMeshPath.empty()) {
+                return nullptr;
+            }
+            const auto it = skinningBindingsByMeshPath.find(meshPath);
+            return it != skinningBindingsByMeshPath.end() ? &it->second : nullptr;
+        }
+
+        size_t RegisterMesh(const UsdGeomMesh& mesh, const SdfPath& cacheKey, const MeshSkinningBinding* skinning)
         {
             auto [it, inserted] = meshIndexByKey.try_emplace(cacheKey, sourceMeshes.size());
             if (inserted) {
-                sourceMeshes.push_back(mesh);
+                SourceMeshEntry entry;
+                entry.mesh = mesh;
+                if (skinning) {
+                    entry.skinning = *skinning;
+                    entry.hasSkinning = true;
+                }
+                sourceMeshes.push_back(std::move(entry));
             }
             return it->second;
         }
@@ -3057,6 +3253,10 @@ private:
                 return proto;
             }
 
+            if (const UsdSkelRoot ancestorSkelRoot = UsdSkelRoot::Find(protoRoot)) {
+                EnsureSkelRootPopulated(ancestorSkelRoot);
+            }
+
             const auto predicate = UsdTraverseInstanceProxies(UsdPrimIsActive && UsdPrimIsDefined && UsdPrimIsLoaded);
             UsdPrimRange range(protoRoot, predicate);
             for (auto iter = range.begin(); iter != range.end(); ++iter) {
@@ -3064,6 +3264,10 @@ private:
                 if (IsPathIgnored(prim.GetPath(), ignorePaths) || IsPrimLocallyInvisible(prim, time)) {
                     iter.PruneChildren();
                     continue;
+                }
+
+                if (const UsdSkelRoot skelRoot{ prim }) {
+                    EnsureSkelRootPopulated(skelRoot);
                 }
 
                 GfMatrix4d relativeTransform(1.0);
@@ -3081,12 +3285,33 @@ private:
                     });
                 }
                 else if (const UsdGeomMesh mesh{ prim }) {
-                    proto.meshes.push_back(PrototypeMeshEntry{
-                        prim.GetPath(),
-                        RegisterMesh(mesh, ResolveMeshCacheKey(prim)),
-                        relativeTransform,
-                        resetsXformStack
-                    });
+                    const MeshSkinningBinding* skinning = FindSkinningBinding(prim.GetPath());
+                    const SdfPath cacheKey = skinning ? prim.GetPath() : ResolveMeshCacheKey(prim);
+                    PrototypeMeshEntry entry;
+                    entry.primPath = prim.GetPath();
+                    entry.meshIndex = RegisterMesh(mesh, cacheKey, skinning);
+                    entry.relativeTransform = relativeTransform;
+                    entry.resetsXformStack = resetsXformStack;
+                    if (skinning && skinning->hasJointInfluences) {
+                        if (const UsdPrim skelPrim = stage.GetPrimAtPath(skinning->skeletonPath)) {
+                            if (skelPrim == protoRoot) {
+                                entry.skelRelativeTransform = GfMatrix4d(1.0);
+                                entry.skelResetsXformStack = false;
+                                entry.hasSkelTransform = true;
+                            }
+                            else if (skelPrim.GetPath().HasPrefix(protoRoot.GetPath())) {
+                                entry.skelRelativeTransform = xformCache.ComputeRelativeTransform(
+                                    skelPrim, protoRoot, &entry.skelResetsXformStack);
+                                entry.hasSkelTransform = true;
+                            }
+                            else {
+                                entry.skelRelativeTransform = xformCache.GetLocalToWorldTransform(skelPrim);
+                                entry.skelResetsXformStack = true;
+                                entry.hasSkelTransform = true;
+                            }
+                        }
+                    }
+                    proto.meshes.push_back(std::move(entry));
                 }
             }
             return proto;
@@ -3148,6 +3373,12 @@ private:
                     inst.meshToWorld = entry.resetsXformStack
                         ? entry.relativeTransform
                         : entry.relativeTransform * instanceToWorld;
+                    if (entry.hasSkelTransform) {
+                        inst.skelToWorld = entry.skelResetsXformStack
+                            ? entry.skelRelativeTransform
+                            : entry.skelRelativeTransform * instanceToWorld;
+                        inst.hasSkelToWorld = true;
+                    }
                     inst.primPath = entry.primPath;
                     inst.instancerPath = instancerPath;
                     inst.ancestorInstancerPaths = ancestorStack;
@@ -3172,8 +3403,13 @@ private:
         UsdTimeCode time;
         std::span<const SdfPath> ignorePaths;
         UsdGeomXformCache xformCache;
+        UsdSkelCache skelCache;
         std::vector<MeshInstance>& instances;
-        std::vector<UsdGeomMesh> sourceMeshes;
+        std::vector<SourceMeshEntry> sourceMeshes;
+        std::vector<SkeletonSkinningData> skeletons;
+        std::unordered_set<SdfPath, SdfPath::Hash> populatedSkelRoots;
+        std::unordered_map<SdfPath, size_t, SdfPath::Hash> skeletonIndexByPath;
+        std::unordered_map<SdfPath, MeshSkinningBinding, SdfPath::Hash> skinningBindingsByMeshPath;
         std::unordered_map<SdfPath, size_t, SdfPath::Hash> meshIndexByKey;
         std::unordered_map<SdfPath, std::unique_ptr<CachedPrototype>, SdfPath::Hash> prototypeCache;
     };

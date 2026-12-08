@@ -8,7 +8,15 @@
 #include <pxr/usd/usdGeom/scope.h>
 #include <pxr/usd/usdGeom/sphere.h>
 #include <pxr/usd/usdGeom/xform.h>
+#include <pxr/usd/usdGeom/xformCache.h>
 #include <pxr/usd/usdGeom/xformCommonAPI.h>
+#include <pxr/usd/usdSkel/animation.h>
+#include <pxr/usd/usdSkel/bakeSkinning.h>
+#include <pxr/usd/usdSkel/bindingAPI.h>
+#include <pxr/usd/usdSkel/blendShape.h>
+#include <pxr/usd/usdSkel/root.h>
+#include <pxr/usd/usdSkel/skeleton.h>
+#include <pxr/usd/usdSkel/tokens.h>
 
 #include <chrono>
 #include <cmath>
@@ -930,7 +938,7 @@ static bool TestRaycastMesh()
                 return fail("build-time ignore must not affect RealInstancer sharing external prototype");
         }
 
-        // 7b. Dynamic SetIgnorePrims & per-query ignorePaths on retained context
+        // 7b. Dynamic SetIgnorePrims on retained context
         {
             IRaycastContextPtr ctx = CreateRaycastContext(*stage);
             RaycastHit hit;
@@ -942,12 +950,6 @@ static bool TestRaycastMesh()
                 return fail("without ignore, should hit preview instanceable mesh");
             if (!ctx->Raycast(rayPI, hit) || hit.instancerPath != SdfPath("/World/__Preview/Scatter"))
                 return fail("without ignore, should hit preview PointInstancer");
-
-            // Per-query ignore does not mutate context
-            if (!ctx->Raycast(rayBody, hit, previewIgnore) || hit.primPath != SdfPath("/World/Ground"))
-                return fail("per-query ignore should skip preview body");
-            if (!ctx->Raycast(rayBody, hit) || hit.primPath != SdfPath("/World/__Preview/Body"))
-                return fail("per-query ignore should not persist");
 
             // SetIgnorePrims ignores entire preview subtree while keeping RealInstancer
             ctx->SetIgnorePrims(previewIgnore);
@@ -1211,6 +1213,357 @@ static bool TestRaycastMesh()
                 !NearVec3f(hit.position, GfVec3f(12.0f, 0.0f, 4.0f)) ||
                 !NearVec3f(hit.normal, GfVec3f(0.0f, 0.0f, 1.0f)))
                 return fail("General path hexagon 1 failed");
+        }
+    }
+
+    // 12. LBS スキニング（SkelRoot/Skeleton/Mesh の各 Xform・geomBindTransform・複数ジョイントブレンド・タイムサンプル・非表示 Skeleton）
+    //     UsdSkelBakeSkinning でベイクした ground truth との一致を検証する
+    {
+        auto buildSkinnedStage = [](const TfToken& skinningMethod, bool hideSkeleton, bool withBlendShape) {
+            UsdStageRefPtr stage = UsdStage::CreateInMemory();
+            UsdSkelRoot root = UsdSkelRoot::Define(stage, SdfPath("/World/Char"));
+            UsdGeomXformCommonAPI(root).SetTranslate(GfVec3d(10.0, 2.0, 0.0));
+
+            UsdSkelSkeleton skel = UsdSkelSkeleton::Define(stage, SdfPath("/World/Char/Skel"));
+            UsdGeomXformCommonAPI(skel).SetTranslate(GfVec3d(5.0, 0.0, 1.0));
+            if (hideSkeleton) {
+                UsdGeomImageable(skel).MakeInvisible();
+            }
+
+            VtTokenArray joints{ TfToken("Root"), TfToken("Root/Tip") };
+            VtMatrix4dArray bindXforms{
+                GfMatrix4d(1.0),
+                GfMatrix4d(1.0).SetTranslate(GfVec3d(2.0, 0.0, 0.0)),
+            };
+            VtMatrix4dArray restXforms{
+                GfMatrix4d(1.0),
+                GfMatrix4d(1.0).SetTranslate(GfVec3d(2.0, 0.0, 0.0)),
+            };
+            skel.CreateJointsAttr().Set(joints);
+            skel.CreateBindTransformsAttr().Set(bindXforms);
+            skel.CreateRestTransformsAttr().Set(restXforms);
+
+            UsdSkelAnimation anim = UsdSkelAnimation::Define(stage, SdfPath("/World/Char/Anim"));
+            anim.CreateJointsAttr().Set(joints);
+            // t=0: Root を (+0, +4, +2) 移動、Tip を Z 軸回り 90 度回転
+            anim.CreateTranslationsAttr().Set(VtVec3fArray{ GfVec3f(0.0f, 4.0f, 2.0f), GfVec3f(2.0f, 0.0f, 0.0f) }, UsdTimeCode(0.0));
+            anim.CreateRotationsAttr().Set(VtQuatfArray{
+                GfQuatf(1.0f),
+                GfQuatf(GfRotation(GfVec3d(0.0, 0.0, 1.0), 90.0).GetQuat()),
+            }, UsdTimeCode(0.0));
+            anim.CreateScalesAttr().Set(VtVec3hArray{ GfVec3h(1.0f), GfVec3h(1.0f) }, UsdTimeCode(0.0));
+            // t=10: Root を (+0, -6, +5) 移動、Tip を X 軸回り 45 度回転
+            anim.CreateTranslationsAttr().Set(VtVec3fArray{ GfVec3f(0.0f, -6.0f, 5.0f), GfVec3f(2.0f, 0.0f, 0.0f) }, UsdTimeCode(10.0));
+            anim.CreateRotationsAttr().Set(VtQuatfArray{
+                GfQuatf(1.0f),
+                GfQuatf(GfRotation(GfVec3d(1.0, 0.0, 0.0), 45.0).GetQuat()),
+            }, UsdTimeCode(10.0));
+            anim.CreateScalesAttr().Set(VtVec3hArray{ GfVec3h(1.0f), GfVec3h(1.0f) }, UsdTimeCode(10.0));
+
+            if (withBlendShape) {
+                anim.CreateBlendShapesAttr().Set(VtTokenArray{ TfToken("Lift") });
+                anim.CreateBlendShapeWeightsAttr().Set(VtFloatArray{ 0.5f }, UsdTimeCode(0.0));
+                anim.CreateBlendShapeWeightsAttr().Set(VtFloatArray{ 1.0f }, UsdTimeCode(10.0));
+            }
+
+            UsdSkelBindingAPI skelBinding = UsdSkelBindingAPI::Apply(skel.GetPrim());
+            skelBinding.CreateAnimationSourceRel().SetTargets(SdfPathVector{ anim.GetPath() });
+
+            UsdGeomMesh mesh = UsdGeomMesh::Define(stage, SdfPath("/World/Char/Mesh"));
+            // Mesh 自身にダミーの平行移動 Xform を付けても、スキニング時は Skeleton の空間で評価されることを確認する。
+            UsdGeomXformCommonAPI(mesh).SetTranslate(GfVec3d(-100.0, -100.0, -100.0));
+            // ローカル x=[0..4], y=[-1..1], z=0 の 2x1 クワッドストリップ
+            VtVec3fArray pts{
+                GfVec3f(0.0f, -1.0f, 0.0f), GfVec3f(2.0f, -1.0f, 0.0f), GfVec3f(4.0f, -1.0f, 0.0f),
+                GfVec3f(0.0f,  1.0f, 0.0f), GfVec3f(2.0f,  1.0f, 0.0f), GfVec3f(4.0f,  1.0f, 0.0f),
+            };
+            mesh.CreatePointsAttr().Set(pts);
+            mesh.CreateFaceVertexCountsAttr().Set(VtIntArray{ 4, 4 });
+            mesh.CreateFaceVertexIndicesAttr().Set(VtIntArray{ 0, 1, 4, 3, 1, 2, 5, 4 });
+
+            UsdSkelBindingAPI meshBinding = UsdSkelBindingAPI::Apply(mesh.GetPrim());
+            meshBinding.CreateSkeletonRel().SetTargets(SdfPathVector{ skel.GetPath() });
+            meshBinding.CreateSkinningMethodAttr().Set(skinningMethod);
+            // 非自明な geomBindTransform を設定
+            meshBinding.CreateGeomBindTransformAttr().Set(GfMatrix4d(1.0).SetTranslate(GfVec3d(0.0, 0.5, 0.0)));
+            meshBinding.CreateJointIndicesPrimvar(false, 2).Set(VtIntArray{
+                0, 1,  0, 1,  1, 0,
+                0, 1,  0, 1,  1, 0,
+            });
+            meshBinding.CreateJointWeightsPrimvar(false, 2).Set(VtFloatArray{
+                1.0f, 0.0f,  0.5f, 0.5f,  1.0f, 0.0f,
+                1.0f, 0.0f,  0.5f, 0.5f,  1.0f, 0.0f,
+            });
+
+            if (withBlendShape) {
+                UsdSkelBlendShape bs = UsdSkelBlendShape::Define(stage, SdfPath("/World/Char/Mesh/LiftShape"));
+                bs.CreateOffsetsAttr().Set(VtVec3fArray(6, GfVec3f(0.0f, 0.0f, 3.0f)));
+                meshBinding.CreateBlendShapesAttr().Set(VtTokenArray{ TfToken("Lift") });
+                meshBinding.CreateBlendShapeTargetsRel().SetTargets(SdfPathVector{ bs.GetPath() });
+            }
+            return stage;
+        };
+
+        auto verifyAgainstBake = [&](const TfToken& method, bool hideSkeleton, bool withBlendShape, const char* label) -> bool {
+            UsdStageRefPtr liveStage = buildSkinnedStage(method, hideSkeleton, withBlendShape);
+            UsdStageRefPtr bakedStage = buildSkinnedStage(method, hideSkeleton, withBlendShape);
+            if (!UsdSkelBakeSkinning(UsdSkelRoot::Get(bakedStage, SdfPath("/World/Char")))) {
+                return fail((std::string(label) + ": UsdSkelBakeSkinning failed").c_str());
+            }
+
+            // ベイク済みステージから SkelRoot 配下のスキニングバインドを無効化する必要はないが、
+            // ベイク済み頂点のワールド座標を直接参照して地面真値レイを作る。
+            for (double tVal : { 0.0, 10.0 }) {
+                const UsdTimeCode tc(tVal);
+                IRaycastContextPtr liveCtx = CreateRaycastContext(*liveStage, tc);
+                // ベイク済み Mesh を純粋な非スキニングステージへコピーして ground truth とする
+                UsdStageRefPtr gtStage = UsdStage::CreateInMemory();
+                UsdGeomMesh gtMesh = UsdGeomMesh::Define(gtStage, SdfPath("/World/Char/Mesh"));
+                const UsdGeomMesh bakedMesh = UsdGeomMesh::Get(bakedStage, SdfPath("/World/Char/Mesh"));
+                VtVec3fArray bakedPts;
+                VtIntArray bakedCounts, bakedIndices;
+                bakedMesh.GetPointsAttr().Get(&bakedPts, tc);
+                bakedMesh.GetFaceVertexCountsAttr().Get(&bakedCounts, tc);
+                bakedMesh.GetFaceVertexIndicesAttr().Get(&bakedIndices, tc);
+                UsdGeomXformCache bakedXf(tc);
+                const GfMatrix4d bakedToWorld = bakedXf.GetLocalToWorldTransform(bakedMesh.GetPrim());
+                for (GfVec3f& p : bakedPts) {
+                    p = GfVec3f(bakedToWorld.Transform(GfVec3d(p)));
+                }
+                gtMesh.CreatePointsAttr().Set(bakedPts);
+                gtMesh.CreateFaceVertexCountsAttr().Set(bakedCounts);
+                gtMesh.CreateFaceVertexIndicesAttr().Set(bakedIndices);
+
+                IRaycastContextPtr gtCtx = CreateRaycastContext(*gtStage, UsdTimeCode::Default());
+
+                // バインドポーズ（Skel/Mesh のデフォーム前位置）では当たらないこと
+                RaycastHit dummyHit;
+                if (liveCtx->Raycast(GfRay(GfVec3d(-85.0, -98.0, 20.0), GfVec3d(0, 0, -1)), dummyHit)) {
+                    return fail((std::string(label) + ": should not hit unskinned mesh xform position").c_str());
+                }
+
+                // 複数レイで ground truth と位置・法線・ヒット有無が完全一致すること
+                const GfRange3f gtBounds = FastBounds(bakedPts);
+                const GfVec3f mn = gtBounds.GetMin();
+                const GfVec3f mx = gtBounds.GetMax();
+                int hitCount = 0;
+                for (int iy = 0; iy < 5; ++iy) {
+                    for (int ix = 0; ix < 5; ++ix) {
+                        // クワッド共有辺 (0.5) 上のタイブレーク差を避けるため非対称にサンプルする
+                        const double fx = mn[0] + (mx[0] - mn[0]) * ((ix + 0.37) / 5.0);
+                        const double fy = mn[1] + (mx[1] - mn[1]) * ((iy + 0.41) / 5.0);
+                        const GfRay ray(GfVec3d(fx, fy, mx[2] + 30.0), GfVec3d(0.0, 0.0, -1.0));
+                        RaycastHit hLive, hGt;
+                        const bool liveHit = liveCtx->Raycast(ray, hLive);
+                        const bool gtHit = gtCtx->Raycast(ray, hGt);
+                        if (liveHit != gtHit) {
+                            return fail((std::string(label) + ": hit/miss mismatch vs baked ground truth").c_str());
+                        }
+                        if (liveHit) {
+                            ++hitCount;
+                            if (!NearVec3f(hLive.position, hGt.position, 2e-3f) ||
+                                !NearVec3f(hLive.normal, hGt.normal, 2e-3f) ||
+                                hLive.primPath != SdfPath("/World/Char/Mesh")) {
+                                std::cerr << "  t=" << tVal << " livePos=" << hLive.position << " gtPos=" << hGt.position
+                                          << " liveN=" << hLive.normal << " gtN=" << hGt.normal << "\n";
+                                return fail((std::string(label) + ": hit position/normal mismatch vs baked ground truth").c_str());
+                            }
+                        }
+                    }
+                }
+                if (hitCount < 4) {
+                    return fail((std::string(label) + ": expected multiple hits on deformed mesh").c_str());
+                }
+            }
+            return true;
+        };
+
+        if (!verifyAgainstBake(UsdSkelTokens->classicLinear, true, false, "LBS skinning (hidden skeleton)")) return false;
+        if (!verifyAgainstBake(UsdSkelTokens->dualQuaternion, false, false, "DualQuaternion skinning")) return false;
+        if (!verifyAgainstBake(UsdSkelTokens->classicLinear, false, true, "LBS + BlendShape")) return false;
+    }
+
+    // 13. Rigid スキニング (constant interpolation) vs UsdSkelBakeSkinning
+    {
+        auto buildRigidStage = []() {
+            UsdStageRefPtr stage = UsdStage::CreateInMemory();
+            UsdSkelRoot root = UsdSkelRoot::Define(stage, SdfPath("/World/RigidChar"));
+            UsdGeomXformCommonAPI(root).SetTranslate(GfVec3d(3.0, 0.0, 0.0));
+
+            UsdSkelSkeleton skel = UsdSkelSkeleton::Define(stage, SdfPath("/World/RigidChar/Skel"));
+            skel.CreateJointsAttr().Set(VtTokenArray{ TfToken("Root") });
+            skel.CreateBindTransformsAttr().Set(VtMatrix4dArray{ GfMatrix4d(1.0) });
+            skel.CreateRestTransformsAttr().Set(VtMatrix4dArray{ GfMatrix4d(1.0) });
+
+            UsdSkelAnimation anim = UsdSkelAnimation::Define(stage, SdfPath("/World/RigidChar/Anim"));
+            anim.CreateJointsAttr().Set(VtTokenArray{ TfToken("Root") });
+            anim.CreateTranslationsAttr().Set(VtVec3fArray{ GfVec3f(7.0f, 5.0f, 2.0f) });
+            anim.CreateRotationsAttr().Set(VtQuatfArray{ GfQuatf(GfRotation(GfVec3d(0, 1, 0), 30.0).GetQuat()) });
+            anim.CreateScalesAttr().Set(VtVec3hArray{ GfVec3h(1.0f) });
+            UsdSkelBindingAPI::Apply(skel.GetPrim()).CreateAnimationSourceRel().SetTargets(SdfPathVector{ anim.GetPath() });
+
+            UsdGeomMesh mesh = DefineQuadMesh(stage, SdfPath("/World/RigidChar/Mesh"), 1.0f);
+            UsdGeomXformCommonAPI(mesh).SetTranslate(GfVec3d(-50.0, 0.0, 0.0));
+            UsdSkelBindingAPI mb = UsdSkelBindingAPI::Apply(mesh.GetPrim());
+            mb.CreateSkeletonRel().SetTargets(SdfPathVector{ skel.GetPath() });
+            mb.CreateGeomBindTransformAttr().Set(GfMatrix4d(1.0).SetTranslate(GfVec3d(0.0, 1.0, 0.0)));
+            mb.CreateJointIndicesPrimvar(true, 1).Set(VtIntArray{ 0 });
+            mb.CreateJointWeightsPrimvar(true, 1).Set(VtFloatArray{ 1.0f });
+            return stage;
+        };
+
+        UsdStageRefPtr liveStage = buildRigidStage();
+        UsdStageRefPtr bakedStage = buildRigidStage();
+        if (!UsdSkelBakeSkinning(UsdSkelRoot::Get(bakedStage, SdfPath("/World/RigidChar")))) {
+            return fail("Rigid skinning bake failed");
+        }
+        const UsdGeomMesh bakedMesh = UsdGeomMesh::Get(bakedStage, SdfPath("/World/RigidChar/Mesh"));
+        VtVec3fArray bakedPts;
+        bakedMesh.GetPointsAttr().Get(&bakedPts);
+        UsdGeomXformCache xf;
+        const GfMatrix4d m = xf.GetLocalToWorldTransform(bakedMesh.GetPrim());
+        GfVec3d center(0.0);
+        for (const GfVec3f& p : bakedPts) center += m.Transform(GfVec3d(p));
+        center /= static_cast<double>(bakedPts.size());
+
+        RaycastHit hit;
+        if (!RaycastMesh(*liveStage, GfRay(center + GfVec3d(0.0, 0.0, 20.0), GfVec3d(0, 0, -1)), hit)) {
+            return fail("Rigid skinned mesh should hit at deformed center");
+        }
+        if (!NearVec3f(hit.position, GfVec3f(center), 2e-3f) || hit.primPath != SdfPath("/World/RigidChar/Mesh")) {
+            return fail("Rigid skinned mesh hit mismatch vs baked ground truth");
+        }
+        // 元の未スキニング位置には当たらないこと
+        if (RaycastMesh(*liveStage, GfRay(GfVec3d(-47.0, 0.0, 20.0), GfVec3d(0, 0, -1)), hit)) {
+            return fail("Rigid skinned mesh should not hit unskinned position");
+        }
+    }
+
+    // 14. BlendShape 単体（ジョイントインフルエンスなし）
+    {
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+        UsdSkelRoot root = UsdSkelRoot::Define(stage, SdfPath("/World/BsOnly"));
+        UsdSkelSkeleton skel = UsdSkelSkeleton::Define(stage, SdfPath("/World/BsOnly/Skel"));
+        skel.CreateJointsAttr().Set(VtTokenArray{ TfToken("Root") });
+        skel.CreateBindTransformsAttr().Set(VtMatrix4dArray{ GfMatrix4d(1.0) });
+        skel.CreateRestTransformsAttr().Set(VtMatrix4dArray{ GfMatrix4d(1.0) });
+
+        UsdSkelAnimation anim = UsdSkelAnimation::Define(stage, SdfPath("/World/BsOnly/Anim"));
+        anim.CreateBlendShapesAttr().Set(VtTokenArray{ TfToken("PushZ") });
+        anim.CreateBlendShapeWeightsAttr().Set(VtFloatArray{ 1.0f });
+        UsdSkelBindingAPI::Apply(skel.GetPrim()).CreateAnimationSourceRel().SetTargets(SdfPathVector{ anim.GetPath() });
+
+        UsdGeomMesh mesh = DefineQuadMesh(stage, SdfPath("/World/BsOnly/Mesh"), 1.0f);
+        UsdGeomXformCommonAPI(mesh).SetTranslate(GfVec3d(20.0, 0.0, 0.0));
+        UsdSkelBlendShape bs = UsdSkelBlendShape::Define(stage, SdfPath("/World/BsOnly/Mesh/PushZ"));
+        bs.CreateOffsetsAttr().Set(VtVec3fArray(4, GfVec3f(0.0f, 0.0f, 6.0f)));
+        UsdSkelBindingAPI mb = UsdSkelBindingAPI::Apply(mesh.GetPrim());
+        mb.CreateSkeletonRel().SetTargets(SdfPathVector{ skel.GetPath() });
+        mb.CreateBlendShapesAttr().Set(VtTokenArray{ TfToken("PushZ") });
+        mb.CreateBlendShapeTargetsRel().SetTargets(SdfPathVector{ bs.GetPath() });
+
+        RaycastHit hit;
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(20.0, 0.0, 20.0), GfVec3d(0, 0, -1)), hit) ||
+            !NearVec3f(hit.position, GfVec3f(20.0f, 0.0f, 6.0f)) ||
+            !NearVec3f(hit.normal, GfVec3f(0.0f, 0.0f, 1.0f))) {
+            return fail("BlendShape-only mesh raycast mismatch");
+        }
+    }
+
+    // 15. instanceable SkelRoot 2 体 + PointInstancer プロトタイプ内 SkelRoot
+    {
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+        UsdStageRefPtr assetStage = UsdStage::CreateInMemory();
+        {
+            UsdSkelRoot root = UsdSkelRoot::Define(assetStage, SdfPath("/CharAsset"));
+            UsdSkelSkeleton skel = UsdSkelSkeleton::Define(assetStage, SdfPath("/CharAsset/Skel"));
+            skel.CreateJointsAttr().Set(VtTokenArray{ TfToken("Root") });
+            skel.CreateBindTransformsAttr().Set(VtMatrix4dArray{ GfMatrix4d(1.0) });
+            skel.CreateRestTransformsAttr().Set(VtMatrix4dArray{ GfMatrix4d(1.0) });
+
+            UsdSkelAnimation anim = UsdSkelAnimation::Define(assetStage, SdfPath("/CharAsset/Anim"));
+            anim.CreateJointsAttr().Set(VtTokenArray{ TfToken("Root") });
+            anim.CreateTranslationsAttr().Set(VtVec3fArray{ GfVec3f(0.0f, 0.0f, 5.0f) });
+            anim.CreateRotationsAttr().Set(VtQuatfArray{ GfQuatf(1.0f) });
+            anim.CreateScalesAttr().Set(VtVec3hArray{ GfVec3h(1.0f) });
+            UsdSkelBindingAPI::Apply(skel.GetPrim()).CreateAnimationSourceRel().SetTargets(SdfPathVector{ anim.GetPath() });
+
+            UsdGeomMesh mesh = DefineQuadMesh(assetStage, SdfPath("/CharAsset/Mesh"), 1.0f);
+            UsdSkelBindingAPI mb = UsdSkelBindingAPI::Apply(mesh.GetPrim());
+            mb.CreateSkeletonRel().SetTargets(SdfPathVector{ skel.GetPath() });
+            mb.CreateJointIndicesPrimvar(false, 1).Set(VtIntArray(4, 0));
+            mb.CreateJointWeightsPrimvar(false, 1).Set(VtFloatArray(4, 1.0f));
+        }
+
+        // instanceable SkelRoot x2
+        const SdfPath instPaths[2] = { SdfPath("/World/InstA"), SdfPath("/World/InstB") };
+        const double instX[2] = { 0.0, 20.0 };
+        for (int i = 0; i < 2; ++i) {
+            UsdPrim p = stage->DefinePrim(instPaths[i]);
+            p.GetReferences().AddReference(assetStage->GetRootLayer()->GetIdentifier(), SdfPath("/CharAsset"));
+            p.SetInstanceable(true);
+            UsdGeomXformCommonAPI(p).SetTranslate(GfVec3d(instX[i], 0.0, 0.0));
+        }
+
+        // PointInstancer プロトタイプ内 SkelRoot
+        UsdGeomPointInstancer pi = UsdGeomPointInstancer::Define(stage, SdfPath("/World/SkelPI"));
+        UsdPrim protoPrim = stage->DefinePrim(SdfPath("/World/SkelPI/Protos/CharProto"));
+        protoPrim.GetReferences().AddReference(assetStage->GetRootLayer()->GetIdentifier(), SdfPath("/CharAsset"));
+        pi.CreatePrototypesRel().SetTargets(SdfPathVector{ protoPrim.GetPath() });
+        pi.CreateProtoIndicesAttr().Set(VtIntArray{ 0, 0 });
+        pi.CreatePositionsAttr().Set(VtVec3fArray{ GfVec3f(40.0f, 0.0f, 0.0f), GfVec3f(60.0f, 0.0f, 2.0f) });
+
+        IRaycastContextPtr ctx = CreateRaycastContext(*stage);
+        RaycastHit hit;
+        if (!ctx->Raycast(GfRay(GfVec3d(0.0, 0.0, 20.0), GfVec3d(0, 0, -1)), hit) ||
+            !NearVec3f(hit.position, GfVec3f(0.0f, 0.0f, 5.0f)) ||
+            hit.primPath != SdfPath("/World/InstA/Mesh")) {
+            return fail("instanceable SkelRoot A failed");
+        }
+        if (!ctx->Raycast(GfRay(GfVec3d(20.0, 0.0, 20.0), GfVec3d(0, 0, -1)), hit) ||
+            !NearVec3f(hit.position, GfVec3f(20.0f, 0.0f, 5.0f)) ||
+            hit.primPath != SdfPath("/World/InstB/Mesh")) {
+            return fail("instanceable SkelRoot B failed");
+        }
+        if (!ctx->Raycast(GfRay(GfVec3d(40.0, 0.0, 20.0), GfVec3d(0, 0, -1)), hit) ||
+            !NearVec3f(hit.position, GfVec3f(40.0f, 0.0f, 5.0f)) ||
+            hit.instancerPath != SdfPath("/World/SkelPI") ||
+            hit.instanceIndex != 0) {
+            return fail("PointInstancer SkelRoot instance 0 failed");
+        }
+        if (!ctx->Raycast(GfRay(GfVec3d(60.0, 0.0, 20.0), GfVec3d(0, 0, -1)), hit) ||
+            !NearVec3f(hit.position, GfVec3f(60.0f, 0.0f, 7.0f)) ||
+            hit.instancerPath != SdfPath("/World/SkelPI") ||
+            hit.instanceIndex != 1) {
+            return fail("PointInstancer SkelRoot instance 1 failed");
+        }
+    }
+
+    // 16. SkelRoot 外の Mesh は SkelBindingAPI があってもスキニングされない (OpenUSD 仕様)
+    {
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+        UsdGeomXform scope = UsdGeomXform::Define(stage, SdfPath("/World/NoSkelRoot"));
+        UsdSkelSkeleton skel = UsdSkelSkeleton::Define(stage, SdfPath("/World/NoSkelRoot/Skel"));
+        skel.CreateJointsAttr().Set(VtTokenArray{ TfToken("Root") });
+        skel.CreateBindTransformsAttr().Set(VtMatrix4dArray{ GfMatrix4d(1.0) });
+        skel.CreateRestTransformsAttr().Set(VtMatrix4dArray{ GfMatrix4d(1.0) });
+        UsdSkelAnimation anim = UsdSkelAnimation::Define(stage, SdfPath("/World/NoSkelRoot/Anim"));
+        anim.CreateJointsAttr().Set(VtTokenArray{ TfToken("Root") });
+        anim.CreateTranslationsAttr().Set(VtVec3fArray{ GfVec3f(0.0f, 0.0f, 10.0f) });
+        anim.CreateRotationsAttr().Set(VtQuatfArray{ GfQuatf(1.0f) });
+        anim.CreateScalesAttr().Set(VtVec3hArray{ GfVec3h(1.0f) });
+        UsdSkelBindingAPI::Apply(skel.GetPrim()).CreateAnimationSourceRel().SetTargets(SdfPathVector{ anim.GetPath() });
+
+        UsdGeomMesh mesh = DefineQuadMesh(stage, SdfPath("/World/NoSkelRoot/Mesh"), 1.0f);
+        UsdSkelBindingAPI mb = UsdSkelBindingAPI::Apply(mesh.GetPrim());
+        mb.CreateSkeletonRel().SetTargets(SdfPathVector{ skel.GetPath() });
+        mb.CreateJointIndicesPrimvar(false, 1).Set(VtIntArray(4, 0));
+        mb.CreateJointWeightsPrimvar(false, 1).Set(VtFloatArray(4, 1.0f));
+
+        RaycastHit hit;
+        if (!RaycastMesh(*stage, GfRay(GfVec3d(0.0, 0.0, 20.0), GfVec3d(0, 0, -1)), hit) ||
+            !NearVec3f(hit.position, GfVec3f(0.0f, 0.0f, 0.0f))) {
+            return fail("Mesh outside SkelRoot should remain unskinned");
         }
     }
 

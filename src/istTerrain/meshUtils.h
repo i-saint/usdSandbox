@@ -199,7 +199,6 @@ public:
     // 交差した場合は最も近い交点の情報を dst に格納して true を返す。
     // dst.distance は ray.GetPoint(dst.distance) == dst.position となるパラメトリック距離。
     virtual bool Raycast(const GfRay& ray, RaycastHit& dst) const = 0;
-    virtual bool Raycast(const GfRay& ray, RaycastHit& dst, std::span<const SdfPath> ignorePaths) const = 0;
 };
 using IRaycastContextPtr = std::shared_ptr<IRaycastContext>;
 
