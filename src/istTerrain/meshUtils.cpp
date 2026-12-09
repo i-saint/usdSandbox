@@ -11,9 +11,12 @@
 #include <cstring>
 #include <immintrin.h>
 #include <limits>
+#include <mutex>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+
+#pragma comment(lib, "user32.lib")
 
 #pragma warning(push, 0)
 #pragma warning(disable: 4244 4273 4305 4996)
@@ -3498,4 +3501,344 @@ bool RaycastMesh(
 {
     const IRaycastContextPtr context = CreateRaycastContext(stage, time, ignorePaths, includedPurposes);
     return context ? context->Raycast(ray, dst) : false;
+}
+
+
+
+namespace {
+
+class RawMouseMonitor
+{
+public:
+    static RawMouseMonitor& Instance()
+    {
+        static RawMouseMonitor instance;
+        return instance;
+    }
+
+    bool Start()
+    {
+        std::lock_guard<std::mutex> lock(lifecycleMutex);
+        if (started.load(std::memory_order_acquire)) {
+            return true;
+        }
+
+        {
+            std::lock_guard<std::mutex> stateLock(stateMutex);
+            moveDeltaX = 0;
+            moveDeltaY = 0;
+            vWheelDelta = 0;
+            hWheelDelta = 0;
+            vWheelTotal = 0;
+            hWheelTotal = 0;
+        }
+
+        readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!readyEvent) {
+            return false;
+        }
+        initSucceeded = false;
+
+        workerThread = CreateThread(nullptr, 0, &RawMouseMonitor::ThreadProc, this, 0, nullptr);
+        if (!workerThread) {
+            CloseHandle(readyEvent);
+            readyEvent = nullptr;
+            return false;
+        }
+
+        WaitForSingleObject(readyEvent, INFINITE);
+        CloseHandle(readyEvent);
+        readyEvent = nullptr;
+
+        if (!initSucceeded) {
+            WaitForSingleObject(workerThread, INFINITE);
+            CloseHandle(workerThread);
+            workerThread = nullptr;
+            return false;
+        }
+
+        started.store(true, std::memory_order_release);
+        return true;
+    }
+
+    void Stop()
+    {
+        std::lock_guard<std::mutex> lock(lifecycleMutex);
+        StopLocked(INFINITE);
+    }
+
+    MouseState GetState(bool consumeDeltas)
+    {
+        if (!started.load(std::memory_order_acquire)) {
+            Start();
+        }
+
+        MouseState out{};
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            out.moveDeltaX = moveDeltaX;
+            out.moveDeltaY = moveDeltaY;
+            out.vWheelDelta = vWheelDelta;
+            out.hWheelDelta = hWheelDelta;
+            out.vWheelTotal = vWheelTotal;
+            out.hWheelTotal = hWheelTotal;
+
+            if (consumeDeltas) {
+                moveDeltaX = 0;
+                moveDeltaY = 0;
+                vWheelDelta = 0;
+                hWheelDelta = 0;
+            }
+        }
+
+        POINT pt{};
+        if (GetCursorPos(&pt)) {
+            out.posX = pt.x;
+            out.posY = pt.y;
+        }
+
+        uint32_t buttons = 0;
+        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) buttons |= MouseButton_Left;
+        if ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) buttons |= MouseButton_Right;
+        if ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0) buttons |= MouseButton_Middle;
+        if ((GetAsyncKeyState(VK_XBUTTON1) & 0x8000) != 0) buttons |= MouseButton_X1;
+        if ((GetAsyncKeyState(VK_XBUTTON2) & 0x8000) != 0) buttons |= MouseButton_X2;
+        out.buttons = buttons;
+
+        return out;
+    }
+
+private:
+    static constexpr wchar_t kWindowClassName[] = L"IstTerrainRawMouseInputWindow";
+    static constexpr USHORT kUsagePageGenericDesktop = 0x01;
+    static constexpr USHORT kUsageMouse = 0x02;
+
+    RawMouseMonitor() = default;
+
+    ~RawMouseMonitor()
+    {
+        // DLL_PROCESS_DETACH 中のローダーロックによるデッドロックを避けるため短い待機に留める。
+        if (started.load(std::memory_order_acquire)) {
+            StopLocked(200);
+        }
+    }
+
+    void StopLocked(DWORD waitTimeoutMs)
+    {
+        started.store(false, std::memory_order_release);
+
+        HWND hwnd = messageHwnd.exchange(nullptr, std::memory_order_acq_rel);
+        if (hwnd) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+
+        if (workerThread) {
+            WaitForSingleObject(workerThread, waitTimeoutMs);
+            CloseHandle(workerThread);
+            workerThread = nullptr;
+        }
+    }
+
+    static HMODULE GetCurrentModule()
+    {
+        HMODULE hMod = nullptr;
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&RawMouseMonitor::GetCurrentModule),
+            &hMod);
+        return hMod;
+    }
+
+    static DWORD WINAPI ThreadProc(LPVOID param)
+    {
+        auto* self = static_cast<RawMouseMonitor*>(param);
+        self->RunMessageLoop();
+        return 0;
+    }
+
+    void RunMessageLoop()
+    {
+        HMODULE hMod = GetCurrentModule();
+
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &RawMouseMonitor::WndProc;
+        wc.hInstance = hMod;
+        wc.lpszClassName = kWindowClassName;
+
+        bool registeredClass = false;
+        if (RegisterClassExW(&wc) != 0) {
+            registeredClass = true;
+        }
+        else if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            SetEvent(readyEvent);
+            return;
+        }
+
+        HWND hwnd = CreateWindowExW(
+            0, kWindowClassName, L"", 0,
+            0, 0, 0, 0,
+            HWND_MESSAGE, nullptr, hMod, this);
+        if (!hwnd) {
+            if (registeredClass) {
+                UnregisterClassW(kWindowClassName, hMod);
+            }
+            SetEvent(readyEvent);
+            return;
+        }
+
+        RAWINPUTDEVICE rid{};
+        rid.usUsagePage = kUsagePageGenericDesktop;
+        rid.usUsage = kUsageMouse;
+        rid.dwFlags = RIDEV_INPUTSINK;
+        rid.hwndTarget = hwnd;
+
+        if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
+            DestroyWindow(hwnd);
+            if (registeredClass) {
+                UnregisterClassW(kWindowClassName, hMod);
+            }
+            SetEvent(readyEvent);
+            return;
+        }
+
+        messageHwnd.store(hwnd, std::memory_order_release);
+        initSucceeded = true;
+        SetEvent(readyEvent);
+
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            DispatchMessageW(&msg);
+        }
+
+        RAWINPUTDEVICE removeRid{};
+        removeRid.usUsagePage = kUsagePageGenericDesktop;
+        removeRid.usUsage = kUsageMouse;
+        removeRid.dwFlags = RIDEV_REMOVE;
+        removeRid.hwndTarget = nullptr;
+        RegisterRawInputDevices(&removeRid, 1, sizeof(removeRid));
+
+        messageHwnd.store(nullptr, std::memory_order_release);
+        if (IsWindow(hwnd)) {
+            DestroyWindow(hwnd);
+        }
+        if (registeredClass) {
+            UnregisterClassW(kWindowClassName, hMod);
+        }
+    }
+
+    void HandleRawInput(HRAWINPUT hRawInput)
+    {
+        alignas(RAWINPUT) BYTE stackBuf[128];
+        UINT size = sizeof(stackBuf);
+        const RAWINPUT* raw = nullptr;
+        std::vector<BYTE> heapBuf;
+
+        const UINT copied = GetRawInputData(hRawInput, RID_INPUT, stackBuf, &size, sizeof(RAWINPUTHEADER));
+        if (copied != static_cast<UINT>(-1)) {
+            raw = reinterpret_cast<const RAWINPUT*>(stackBuf);
+        }
+        else {
+            UINT needed = 0;
+            if (GetRawInputData(hRawInput, RID_INPUT, nullptr, &needed, sizeof(RAWINPUTHEADER)) != 0 || needed == 0) {
+                return;
+            }
+            heapBuf.resize(needed);
+            if (GetRawInputData(hRawInput, RID_INPUT, heapBuf.data(), &needed, sizeof(RAWINPUTHEADER)) != needed) {
+                return;
+            }
+            raw = reinterpret_cast<const RAWINPUT*>(heapBuf.data());
+        }
+
+        if (raw->header.dwType != RIM_TYPEMOUSE) {
+            return;
+        }
+
+        const RAWMOUSE& m = raw->data.mouse;
+        const bool isRelative = (m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0;
+        const int32_t dx = isRelative ? static_cast<int32_t>(m.lLastX) : 0;
+        const int32_t dy = isRelative ? static_cast<int32_t>(m.lLastY) : 0;
+
+        int32_t vDelta = 0;
+        int32_t hDelta = 0;
+        if ((m.usButtonFlags & RI_MOUSE_WHEEL) != 0) {
+            vDelta = static_cast<int16_t>(m.usButtonData);
+        }
+        if ((m.usButtonFlags & RI_MOUSE_HWHEEL) != 0) {
+            hDelta = static_cast<int16_t>(m.usButtonData);
+        }
+
+        if (dx == 0 && dy == 0 && vDelta == 0 && hDelta == 0) {
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(stateMutex);
+        moveDeltaX += dx;
+        moveDeltaY += dy;
+        vWheelDelta += vDelta;
+        hWheelDelta += hDelta;
+        vWheelTotal += vDelta;
+        hWheelTotal += hDelta;
+    }
+
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+    {
+        if (msg == WM_NCCREATE) {
+            const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        auto* self = reinterpret_cast<RawMouseMonitor*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        switch (msg) {
+        case WM_INPUT:
+            if (self) {
+                self->HandleRawInput(reinterpret_cast<HRAWINPUT>(lParam));
+            }
+            return 0;
+
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+
+        default:
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+    }
+
+    std::mutex lifecycleMutex;
+    HANDLE workerThread = nullptr;
+    HANDLE readyEvent = nullptr;
+    bool initSucceeded = false;
+    std::atomic<bool> started{ false };
+    std::atomic<HWND> messageHwnd{ nullptr };
+
+    std::mutex stateMutex;
+    int32_t moveDeltaX = 0;
+    int32_t moveDeltaY = 0;
+    int32_t vWheelDelta = 0;
+    int32_t hWheelDelta = 0;
+    int64_t vWheelTotal = 0;
+    int64_t hWheelTotal = 0;
+};
+
+} // namespace
+
+bool StartRawMouseInput()
+{
+    return RawMouseMonitor::Instance().Start();
+}
+
+void StopRawMouseInput()
+{
+    RawMouseMonitor::Instance().Stop();
+}
+
+MouseState GetRawMouseState(bool consumeDeltas)
+{
+    return RawMouseMonitor::Instance().GetState(consumeDeltas);
 }

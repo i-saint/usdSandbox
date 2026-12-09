@@ -219,3 +219,37 @@ bool RaycastMesh(
     UsdTimeCode time = UsdTimeCode::Default(),
     std::span<const SdfPath> ignorePaths = {},
     std::span<const TfToken> includedPurposes = {});
+
+
+
+enum MouseButtonFlag : uint32_t
+{
+    MouseButton_Left   = 1u << 0,
+    MouseButton_Right  = 1u << 1,
+    MouseButton_Middle = 1u << 2,
+    MouseButton_X1     = 1u << 3,
+    MouseButton_X2     = 1u << 4,
+};
+
+struct MouseState
+{
+    int32_t posX = 0;        // 現在のカーソル X 座標 (スクリーン座標)
+    int32_t posY = 0;        // 現在のカーソル Y 座標 (スクリーン座標)
+    int32_t moveDeltaX = 0;  // 前回消費以降の相対移動量 X
+    int32_t moveDeltaY = 0;  // 前回消費以降の相対移動量 Y
+    int32_t vWheelDelta = 0; // 前回消費以降の垂直ホイール回転量 (1 ノッチ = ±120)
+    int32_t hWheelDelta = 0; // 前回消費以降の水平ホイール (第2ホイール) 回転量 (1 ノッチ = ±120)
+    int64_t vWheelTotal = 0; // 監視開始からの垂直ホイール累積回転量
+    int64_t hWheelTotal = 0; // 監視開始からの水平ホイール累積回転量
+    uint32_t buttons = 0;    // 押下中ボタンのビットマスク (MouseButtonFlag)
+};
+
+// Raw Input (RIDEV_INPUTSINK) によるバックグラウンドのマウス入力監視を開始/停止する。
+// StartRawMouseInput() を明示的に呼ばなくても GetRawMouseState() の初回呼び出し時に自動で開始される。
+// DLL アンロード前やアプリ終了前には StopRawMouseInput() を呼ぶこと。
+bool StartRawMouseInput();
+void StopRawMouseInput();
+
+// Raw Input で収集した現在のマウス状態 (V wheel / H wheel 両方を含む) を取得する。
+// consumeDeltas == true の場合、moveDeltaX/Y, vWheelDelta, hWheelDelta を取得と同時に 0 にリセットする。
+MouseState GetRawMouseState(bool consumeDeltas = true);
