@@ -1847,6 +1847,7 @@ struct SkeletonSkinningData
     UsdSkelSkeletonQuery skelQuery;
     VtMatrix4dArray skinningXforms;
     VtFloatArray animBlendShapeWeights;
+    bool used = false;
     bool hasSkinningXforms = false;
     bool hasBlendShapeWeights = false;
 };
@@ -1878,7 +1879,6 @@ struct MeshInstance
     GfRange3d worldBounds;
     SdfPath primPath;
     SdfPath instancerPath;
-    std::vector<SdfPath> ancestorInstancerPaths;
     int instanceIndex = -1;
     bool hasSkelToWorld = false;
     bool valid = false;
@@ -1899,7 +1899,29 @@ struct PrototypeInstancerEntry
 {
     UsdGeomPointInstancer instancer;
     GfMatrix4d relativeTransform{ 1.0 };
+    UsdGeomImageable::PurposeInfo purposeInfo;
     bool resetsXformStack = false;
+};
+
+struct PrototypeCacheKey
+{
+    SdfPath protoPath;
+    TfToken inheritablePurpose;
+
+    bool operator==(const PrototypeCacheKey& rhs) const
+    {
+        return protoPath == rhs.protoPath && inheritablePurpose == rhs.inheritablePurpose;
+    }
+};
+
+struct PrototypeCacheKeyHash
+{
+    size_t operator()(const PrototypeCacheKey& key) const
+    {
+        size_t h = SdfPath::Hash{}(key.protoPath);
+        h ^= TfToken::HashFunctor{}(key.inheritablePurpose) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
 };
 
 struct CachedPrototype
@@ -1907,6 +1929,26 @@ struct CachedPrototype
     std::vector<PrototypeMeshEntry> meshes;
     std::vector<PrototypeInstancerEntry> nestedInstancers;
 };
+
+static bool IsPurposeIncluded(const TfToken& purpose, std::span<const TfToken> includedPurposes)
+{
+    for (const TfToken& allowed : includedPurposes) {
+        if (allowed == purpose) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static UsdGeomImageable::PurposeInfo ComputePrimPurposeInfo(
+    const UsdPrim& prim,
+    const UsdGeomImageable::PurposeInfo& parentPurposeInfo)
+{
+    if (const UsdGeomImageable imageable{ prim }) {
+        return imageable.ComputePurposeInfo(parentPurposeInfo);
+    }
+    return parentPurposeInfo;
+}
 
 struct PrecomputedRay
 {
@@ -1942,22 +1984,6 @@ static bool IsPathIgnored(const SdfPath& path, std::span<const SdfPath> ignorePa
     }
     for (const SdfPath& ignore : ignorePaths) {
         if (!ignore.IsEmpty() && path.HasPrefix(ignore)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool IsInstanceIgnored(const MeshInstance& inst, std::span<const SdfPath> ignorePaths)
-{
-    if (IsPathIgnored(inst.primPath, ignorePaths)) {
-        return true;
-    }
-    if (!inst.instancerPath.IsEmpty() && IsPathIgnored(inst.instancerPath, ignorePaths)) {
-        return true;
-    }
-    for (const SdfPath& ancestor : inst.ancestorInstancerPaths) {
-        if (IsPathIgnored(ancestor, ignorePaths)) {
             return true;
         }
     }
@@ -2697,16 +2723,11 @@ static TriangleHit IntersectMeshFacesAVX2(
 [[maybe_unused]] static void CollectCandidatesScalar(
     const PrecomputedRay& preRay,
     const std::vector<MeshInstance>& instances,
-    const std::vector<uint8_t>& ignoredMask,
     std::vector<RaycastCandidate>& outCandidates)
 {
     const double infT = std::numeric_limits<double>::infinity();
-    const bool hasContextMask = !ignoredMask.empty();
 
     for (size_t i = 0; i < instances.size(); ++i) {
-        if (hasContextMask && ignoredMask[i]) {
-            continue;
-        }
         double enterT = 0.0;
         if (IntersectRayRangeD(preRay, instances[i].worldBounds, infT, enterT)) {
             outCandidates.push_back(RaycastCandidate{ i, enterT });
@@ -2719,7 +2740,6 @@ static void CollectCandidatesAVX2(
     const PrecomputedRay& preRay,
     size_t instanceCount,
     const std::vector<BoundsPacket4>& boundsPackets,
-    const std::vector<uint8_t>& ignoredMask,
     std::vector<RaycastCandidate>& outCandidates)
 {
     if (boundsPackets.empty()) {
@@ -2736,24 +2756,12 @@ static void CollectCandidatesAVX2(
     const __m256d inf = _mm256_set1_pd(std::numeric_limits<double>::infinity());
     const __m256d allTrue = _mm256_cmp_pd(zero, zero, _CMP_EQ_OQ);
 
-    const bool hasContextMask = !ignoredMask.empty();
     const size_t packetCount = boundsPackets.size();
 
     for (size_t p = 0; p < packetCount; ++p) {
         const size_t baseIdx = p * 4;
         const size_t laneCount = std::min<size_t>(4, instanceCount - baseIdx);
-
-        int activeMask = (1 << laneCount) - 1;
-        if (hasContextMask) {
-            for (size_t lane = 0; lane < laneCount; ++lane) {
-                if (ignoredMask[baseIdx + lane]) {
-                    activeMask &= ~(1 << lane);
-                }
-            }
-            if (activeMask == 0) {
-                continue;
-            }
-        }
+        const int activeMask = (1 << laneCount) - 1;
 
         const BoundsPacket4& pkt = boundsPackets[p];
         __m256d tMin = zero;
@@ -2825,25 +2833,50 @@ static void CollectCandidatesAVX2(
 class RaycastContext final : public IRaycastContext
 {
 public:
-    void Build(const UsdStage& stage, UsdTimeCode time, std::span<const SdfPath> ignorePaths)
+    void Build(
+        const UsdStage& stage,
+        UsdTimeCode time,
+        std::span<const SdfPath> ignorePaths,
+        std::span<const TfToken> includedPurposes)
     {
         meshes.clear();
         instances.clear();
         worldBoundsPackets.clear();
-        ignoredMask.clear();
 
         const UsdPrim pseudoRoot = stage.GetPseudoRoot();
         if (!pseudoRoot) {
             return;
         }
 
-        BuilderState state(stage, time, ignorePaths, instances);
-        UsdPrimRange range(pseudoRoot, UsdTraverseInstanceProxies());
+        const std::array<TfToken, 2> defaultPurposes{
+            UsdGeomTokens->default_,
+            UsdGeomTokens->render,
+        };
+        const std::span<const TfToken> effectivePurposes =
+            includedPurposes.empty() ? std::span<const TfToken>(defaultPurposes) : includedPurposes;
+
+        BuilderState state(stage, time, ignorePaths, effectivePurposes, instances);
+        std::vector<UsdGeomImageable::PurposeInfo> purposeStack;
+        purposeStack.reserve(32);
+        purposeStack.emplace_back(UsdGeomTokens->default_, false);
+
+        UsdPrimRange range = UsdPrimRange::PreAndPostVisit(pseudoRoot, UsdTraverseInstanceProxies());
         for (auto it = range.begin(); it != range.end(); ++it) {
-            const UsdPrim& prim = *it;
-            if (prim.IsPseudoRoot()) {
+            if (it.IsPostVisit()) {
+                purposeStack.pop_back();
                 continue;
             }
+
+            const UsdPrim& prim = *it;
+            const UsdGeomImageable::PurposeInfo& parentPurpose = purposeStack.back();
+            if (prim.IsPseudoRoot()) {
+                purposeStack.push_back(parentPurpose);
+                continue;
+            }
+
+            const UsdGeomImageable::PurposeInfo currentPurpose = ComputePrimPurposeInfo(prim, parentPurpose);
+            purposeStack.push_back(currentPurpose);
+
             if (IsPathIgnored(prim.GetPath(), ignorePaths) || IsPrimLocallyInvisible(prim, time)) {
                 it.PruneChildren();
                 continue;
@@ -2857,10 +2890,12 @@ public:
                 // PointInstancer の子孫はプロトタイプ定義なので直接の走査対象から除外する。
                 it.PruneChildren();
                 const GfMatrix4d instancerToWorld = state.xformCache.GetLocalToWorldTransform(prim);
-                std::vector<SdfPath> ancestorStack;
-                state.CollectPointInstancer(instancer, instancerToWorld, ancestorStack, 0);
+                state.CollectPointInstancer(instancer, instancerToWorld, currentPurpose, 0);
             }
             else if (const UsdGeomMesh mesh{ prim }) {
+                if (!IsPurposeIncluded(currentPurpose.purpose, effectivePurposes)) {
+                    continue;
+                }
                 const MeshSkinningBinding* skinning = state.FindSkinningBinding(prim.GetPath());
                 const SdfPath cacheKey = skinning ? prim.GetPath() : ResolveMeshCacheKey(prim);
                 const size_t meshIndex = state.RegisterMesh(mesh, cacheKey, skinning);
@@ -2884,6 +2919,9 @@ public:
             WorkParallelForN(skeletonCount, [&](size_t begin, size_t end) {
                 for (size_t i = begin; i < end; ++i) {
                     SkeletonSkinningData& skel = state.skeletons[i];
+                    if (!skel.used) {
+                        continue;
+                    }
                     skel.hasSkinningXforms =
                         skel.skelQuery.ComputeSkinningTransforms(&skel.skinningXforms, time) &&
                         !skel.skinningXforms.empty();
@@ -2959,23 +2997,6 @@ public:
         }
     }
 
-    void SetIgnorePrims(std::span<const SdfPath> ignorePaths) override
-    {
-        if (ignorePaths.empty()) {
-            ignoredMask.clear();
-            return;
-        }
-
-        ignoredMask.assign(instances.size(), 0);
-        WorkParallelForN(instances.size(), [&](size_t begin, size_t end) {
-            for (size_t i = begin; i < end; ++i) {
-                if (IsInstanceIgnored(instances[i], ignorePaths)) {
-                    ignoredMask[i] = 1;
-                }
-            }
-        });
-    }
-
     bool Raycast(const GfRay& ray, RaycastHit& dst) const override
     {
         const GfVec3d rayOrigin = ray.GetStartPoint();
@@ -2991,7 +3012,7 @@ public:
 
         std::vector<RaycastCandidate> candidates;
         const double infT = std::numeric_limits<double>::infinity();
-        CollectCandidatesAVX2(preRay, instances.size(), worldBoundsPackets, ignoredMask, candidates);
+        CollectCandidatesAVX2(preRay, instances.size(), worldBoundsPackets, candidates);
 
         if (candidates.empty()) {
             return false;
@@ -3148,10 +3169,16 @@ private:
 
     struct BuilderState
     {
-        BuilderState(const UsdStage& stage, UsdTimeCode time, std::span<const SdfPath> ignorePaths, std::vector<MeshInstance>& instances)
+        BuilderState(
+            const UsdStage& stage,
+            UsdTimeCode time,
+            std::span<const SdfPath> ignorePaths,
+            std::span<const TfToken> includedPurposes,
+            std::vector<MeshInstance>& instances)
             : stage(stage)
             , time(time)
             , ignorePaths(ignorePaths)
+            , includedPurposes(includedPurposes)
             , xformCache(time)
             , instances(instances)
         {
@@ -3183,23 +3210,28 @@ private:
                 }
 
                 const SdfPath skelPath = skel.GetPath();
-                auto [skelIt, skelInserted] = skeletonIndexByPath.try_emplace(skelPath, skeletons.size());
-                if (skelInserted) {
-                    SkeletonSkinningData data;
-                    data.skelQuery = skelQuery;
-                    skeletons.push_back(std::move(data));
-                }
-                const size_t skelIndex = skelIt->second;
+                size_t skelIndex = std::numeric_limits<size_t>::max();
 
                 for (const UsdSkelSkinningQuery& sq : binding.GetSkinningTargets()) {
                     const UsdPrim& targetPrim = sq.GetPrim();
-                    if (!targetPrim || !targetPrim.IsA<UsdGeomMesh>()) {
+                    if (!targetPrim || !targetPrim.IsA<UsdGeomMesh>() ||
+                        IsPathIgnored(targetPrim.GetPath(), ignorePaths)) {
                         continue;
                     }
                     const bool hasJoints = sq.HasJointInfluences();
                     const bool hasBlend = sq.HasBlendShapes();
                     if (!hasJoints && !hasBlend) {
                         continue;
+                    }
+
+                    if (skelIndex == std::numeric_limits<size_t>::max()) {
+                        auto [skelIt, skelInserted] = skeletonIndexByPath.try_emplace(skelPath, skeletons.size());
+                        if (skelInserted) {
+                            SkeletonSkinningData data;
+                            data.skelQuery = skelQuery;
+                            skeletons.push_back(std::move(data));
+                        }
+                        skelIndex = skelIt->second;
                     }
 
                     MeshSkinningBinding mb;
@@ -3232,21 +3264,31 @@ private:
                 if (skinning) {
                     entry.skinning = *skinning;
                     entry.hasSkinning = true;
+                    if (skinning->skeletonIndex < skeletons.size()) {
+                        skeletons[skinning->skeletonIndex].used = true;
+                    }
                 }
                 sourceMeshes.push_back(std::move(entry));
             }
             return it->second;
         }
 
-        const CachedPrototype& GetOrBuildPrototype(const SdfPath& protoPath)
+        const CachedPrototype& GetOrBuildPrototype(
+            const SdfPath& protoPath,
+            const UsdGeomImageable::PurposeInfo& inheritedPurpose)
         {
-            auto [it, inserted] = prototypeCache.try_emplace(protoPath);
+            const PrototypeCacheKey cacheKey{ protoPath, inheritedPurpose.GetInheritablePurpose() };
+            auto [it, inserted] = prototypeCache.try_emplace(cacheKey);
             if (!inserted) {
                 return *it->second;
             }
 
             it->second = std::make_unique<CachedPrototype>();
             CachedPrototype& proto = *it->second;
+
+            if (IsPathIgnored(protoPath, ignorePaths)) {
+                return proto;
+            }
 
             const UsdPrim protoRoot = stage.GetPrimAtPath(protoPath);
             if (!protoRoot || !protoRoot.IsActive()) {
@@ -3257,10 +3299,22 @@ private:
                 EnsureSkelRootPopulated(ancestorSkelRoot);
             }
 
+            std::vector<UsdGeomImageable::PurposeInfo> purposeStack;
+            purposeStack.reserve(16);
+            purposeStack.push_back(inheritedPurpose);
+
             const auto predicate = UsdTraverseInstanceProxies(UsdPrimIsActive && UsdPrimIsDefined && UsdPrimIsLoaded);
-            UsdPrimRange range(protoRoot, predicate);
+            UsdPrimRange range = UsdPrimRange::PreAndPostVisit(protoRoot, predicate);
             for (auto iter = range.begin(); iter != range.end(); ++iter) {
+                if (iter.IsPostVisit()) {
+                    purposeStack.pop_back();
+                    continue;
+                }
+
                 const UsdPrim& prim = *iter;
+                const UsdGeomImageable::PurposeInfo currentPurpose = ComputePrimPurposeInfo(prim, purposeStack.back());
+                purposeStack.push_back(currentPurpose);
+
                 if (IsPathIgnored(prim.GetPath(), ignorePaths) || IsPrimLocallyInvisible(prim, time)) {
                     iter.PruneChildren();
                     continue;
@@ -3281,15 +3335,19 @@ private:
                     proto.nestedInstancers.push_back(PrototypeInstancerEntry{
                         nestedInstancer,
                         relativeTransform,
+                        currentPurpose,
                         resetsXformStack
                     });
                 }
                 else if (const UsdGeomMesh mesh{ prim }) {
+                    if (!IsPurposeIncluded(currentPurpose.purpose, includedPurposes)) {
+                        continue;
+                    }
                     const MeshSkinningBinding* skinning = FindSkinningBinding(prim.GetPath());
-                    const SdfPath cacheKey = skinning ? prim.GetPath() : ResolveMeshCacheKey(prim);
+                    const SdfPath meshKey = skinning ? prim.GetPath() : ResolveMeshCacheKey(prim);
                     PrototypeMeshEntry entry;
                     entry.primPath = prim.GetPath();
-                    entry.meshIndex = RegisterMesh(mesh, cacheKey, skinning);
+                    entry.meshIndex = RegisterMesh(mesh, meshKey, skinning);
                     entry.relativeTransform = relativeTransform;
                     entry.resetsXformStack = resetsXformStack;
                     if (skinning && skinning->hasJointInfluences) {
@@ -3320,7 +3378,7 @@ private:
         void CollectPointInstancer(
             const UsdGeomPointInstancer& instancer,
             const GfMatrix4d& instancerToWorld,
-            std::vector<SdfPath>& ancestorStack,
+            const UsdGeomImageable::PurposeInfo& instancerPurpose,
             int depth)
         {
             if (depth > kMaxInstancerDepth) {
@@ -3359,7 +3417,7 @@ private:
                     continue;
                 }
 
-                const CachedPrototype& proto = GetOrBuildPrototype(protoPaths[protoIndex]);
+                const CachedPrototype& proto = GetOrBuildPrototype(protoPaths[protoIndex], instancerPurpose);
                 if (proto.meshes.empty() && proto.nestedInstancers.empty()) {
                     continue;
                 }
@@ -3381,20 +3439,17 @@ private:
                     }
                     inst.primPath = entry.primPath;
                     inst.instancerPath = instancerPath;
-                    inst.ancestorInstancerPaths = ancestorStack;
                     inst.instanceIndex = instanceIndex;
                     instances.push_back(std::move(inst));
                 }
 
                 if (depth < kMaxInstancerDepth && !proto.nestedInstancers.empty()) {
-                    ancestorStack.push_back(instancerPath);
                     for (const PrototypeInstancerEntry& nested : proto.nestedInstancers) {
                         const GfMatrix4d nestedToWorld = nested.resetsXformStack
                             ? nested.relativeTransform
                             : nested.relativeTransform * instanceToWorld;
-                        CollectPointInstancer(nested.instancer, nestedToWorld, ancestorStack, depth + 1);
+                        CollectPointInstancer(nested.instancer, nestedToWorld, nested.purposeInfo, depth + 1);
                     }
-                    ancestorStack.pop_back();
                 }
             }
         }
@@ -3402,6 +3457,7 @@ private:
         const UsdStage& stage;
         UsdTimeCode time;
         std::span<const SdfPath> ignorePaths;
+        std::span<const TfToken> includedPurposes;
         UsdGeomXformCache xformCache;
         UsdSkelCache skelCache;
         std::vector<MeshInstance>& instances;
@@ -3411,13 +3467,12 @@ private:
         std::unordered_map<SdfPath, size_t, SdfPath::Hash> skeletonIndexByPath;
         std::unordered_map<SdfPath, MeshSkinningBinding, SdfPath::Hash> skinningBindingsByMeshPath;
         std::unordered_map<SdfPath, size_t, SdfPath::Hash> meshIndexByKey;
-        std::unordered_map<SdfPath, std::unique_ptr<CachedPrototype>, SdfPath::Hash> prototypeCache;
+        std::unordered_map<PrototypeCacheKey, std::unique_ptr<CachedPrototype>, PrototypeCacheKeyHash> prototypeCache;
     };
 
     std::vector<CachedMesh> meshes;
     std::vector<MeshInstance> instances;
     std::vector<BoundsPacket4> worldBoundsPackets;
-    std::vector<uint8_t> ignoredMask;
 };
 
 } // namespace
@@ -3425,10 +3480,11 @@ private:
 IRaycastContextPtr CreateRaycastContext(
     const UsdStage& stage,
     UsdTimeCode time,
-    std::span<const SdfPath> ignorePaths)
+    std::span<const SdfPath> ignorePaths,
+    std::span<const TfToken> includedPurposes)
 {
     auto context = std::make_shared<RaycastContext>();
-    context->Build(stage, time, ignorePaths);
+    context->Build(stage, time, ignorePaths, includedPurposes);
     return context;
 }
 
@@ -3437,8 +3493,9 @@ bool RaycastMesh(
     const GfRay& ray,
     RaycastHit& dst,
     UsdTimeCode time,
-    std::span<const SdfPath> ignorePaths)
+    std::span<const SdfPath> ignorePaths,
+    std::span<const TfToken> includedPurposes)
 {
-    const IRaycastContextPtr context = CreateRaycastContext(stage, time, ignorePaths);
+    const IRaycastContextPtr context = CreateRaycastContext(stage, time, ignorePaths, includedPurposes);
     return context ? context->Raycast(ray, dst) : false;
 }

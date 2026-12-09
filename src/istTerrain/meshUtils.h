@@ -4,6 +4,7 @@
 #include <pxr/base/gf/matrix4f.h>
 #include <pxr/base/gf/range3f.h>
 #include <pxr/base/gf/ray.h>
+#include <pxr/base/tf/token.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usd/usdGeom/mesh.h>
 
@@ -191,10 +192,6 @@ class IRaycastContext
 public:
     virtual ~IRaycastContext() = default;
 
-    // 指定した prim (およびその子孫) をレイキャスト対象から除外する。
-    // 空 span を渡すと除外設定を解除する。
-    virtual void SetIgnorePrims(std::span<const SdfPath> ignorePaths) = 0;
-
     // 構築済みコンテキストに対してレイキャストを行う。
     // 交差した場合は最も近い交点の情報を dst に格納して true を返す。
     // dst.distance は ray.GetPoint(dst.distance) == dst.position となるパラメトリック距離。
@@ -204,16 +201,21 @@ using IRaycastContextPtr = std::shared_ptr<IRaycastContext>;
 
 // Stage 上の Mesh (PointInstancer 内および instanceable な Mesh を含む) からレイキャスト用コンテキストを構築する。
 // ignorePaths に指定された prim (およびその子孫) は構築対象から除外される。
+// includedPurposes には判定対象とする purpose (UsdGeomTokens->default_, render, proxy, guide) を指定する。
+// includedPurposes が空の場合はデフォルトで { default, render } を対象とする (proxy と guide は無視)。
 IRaycastContextPtr CreateRaycastContext(
     const UsdStage& stage,
     UsdTimeCode time = UsdTimeCode::Default(),
-    std::span<const SdfPath> ignorePaths = {});
+    std::span<const SdfPath> ignorePaths = {},
+    std::span<const TfToken> includedPurposes = {});
 
 // Stage 上の Mesh (PointInstancer 内および instanceable な Mesh を含む) に対して単発でレイキャストを行う。
 // 連続してレイキャストを行う場合は CreateRaycastContext() でコンテキストを保持して使うこと。
+// includedPurposes が空の場合はデフォルトで { default, render } を対象とする (proxy と guide は無視)。
 bool RaycastMesh(
     const UsdStage& stage,
     const GfRay& ray,
     RaycastHit& dst,
     UsdTimeCode time = UsdTimeCode::Default(),
-    std::span<const SdfPath> ignorePaths = {});
+    std::span<const SdfPath> ignorePaths = {},
+    std::span<const TfToken> includedPurposes = {});

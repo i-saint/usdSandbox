@@ -877,7 +877,7 @@ static bool TestRaycastMesh()
             return fail("wrong hit position on animated mesh at time 10");
     }
 
-    // 7. Reusable IRaycastContext + ignorePaths (build-time, SetIgnorePrims, per-query)
+    // 7. Reusable IRaycastContext + build-time ignorePaths
     {
         UsdStageRefPtr stage = UsdStage::CreateInMemory();
 
@@ -924,7 +924,7 @@ static bool TestRaycastMesh()
         const GfRay rayPI(GfVec3d(20.0, 0.0, 10.0), GfVec3d(0, 0, -1));
         const GfRay rayRealPI(GfVec3d(30.0, 0.0, 10.0), GfVec3d(0, 0, -1));
 
-        // 7a. Build-time ignorePaths
+        // 7a. Build-time ignorePaths excludes preview subtree completely
         {
             IRaycastContextPtr ctx = CreateRaycastContext(*stage, UsdTimeCode::Default(), previewIgnore);
             RaycastHit hit;
@@ -938,34 +938,19 @@ static bool TestRaycastMesh()
                 return fail("build-time ignore must not affect RealInstancer sharing external prototype");
         }
 
-        // 7b. Dynamic SetIgnorePrims on retained context
+        // 7b. Without ignorePaths, retained context hits preview meshes and RealInstancer
         {
             IRaycastContextPtr ctx = CreateRaycastContext(*stage);
             RaycastHit hit;
 
-            // Without ignore: hits preview meshes
             if (!ctx->Raycast(rayBody, hit) || hit.primPath != SdfPath("/World/__Preview/Body"))
                 return fail("without ignore, should hit preview body");
             if (!ctx->Raycast(rayInst, hit) || hit.primPath != SdfPath("/World/__Preview/InstPart/Quad"))
                 return fail("without ignore, should hit preview instanceable mesh");
             if (!ctx->Raycast(rayPI, hit) || hit.instancerPath != SdfPath("/World/__Preview/Scatter"))
                 return fail("without ignore, should hit preview PointInstancer");
-
-            // SetIgnorePrims ignores entire preview subtree while keeping RealInstancer
-            ctx->SetIgnorePrims(previewIgnore);
-            if (!ctx->Raycast(rayBody, hit) || hit.primPath != SdfPath("/World/Ground"))
-                return fail("SetIgnorePrims should skip preview body");
-            if (!ctx->Raycast(rayInst, hit) || hit.primPath != SdfPath("/World/Ground"))
-                return fail("SetIgnorePrims should skip preview instanceable mesh");
-            if (!ctx->Raycast(rayPI, hit) || hit.primPath != SdfPath("/World/Ground"))
-                return fail("SetIgnorePrims should skip preview PointInstancer");
             if (!ctx->Raycast(rayRealPI, hit) || hit.instancerPath != SdfPath("/World/RealInstancer"))
-                return fail("SetIgnorePrims must not skip RealInstancer");
-
-            // Clear SetIgnorePrims restores preview hits
-            ctx->SetIgnorePrims({});
-            if (!ctx->Raycast(rayBody, hit) || hit.primPath != SdfPath("/World/__Preview/Body"))
-                return fail("clearing SetIgnorePrims should restore preview hits");
+                return fail("without ignore, should hit RealInstancer");
         }
     }
 
@@ -1564,6 +1549,263 @@ static bool TestRaycastMesh()
         if (!RaycastMesh(*stage, GfRay(GfVec3d(0.0, 0.0, 20.0), GfVec3d(0, 0, -1)), hit) ||
             !NearVec3f(hit.position, GfVec3f(0.0f, 0.0f, 0.0f))) {
             return fail("Mesh outside SkelRoot should remain unskinned");
+        }
+    }
+
+    // 17. Purpose filtering (default={default, render}, explicit purpose lists, inheritance/override, instanceable, PointInstancer, UsdSkel)
+    {
+        UsdStageRefPtr stage = UsdStage::CreateInMemory();
+
+        // x=0: default (unset) at z=0, render at z=2, proxy at z=4, guide at z=6
+        UsdGeomMesh mDefault = DefineQuadMesh(stage, SdfPath("/World/DefaultMesh"), 1.0f);
+        UsdGeomXformCommonAPI(mDefault).SetTranslate(GfVec3d(0.0, 0.0, 0.0));
+
+        UsdGeomMesh mRender = DefineQuadMesh(stage, SdfPath("/World/RenderMesh"), 1.0f);
+        UsdGeomXformCommonAPI(mRender).SetTranslate(GfVec3d(0.0, 0.0, 2.0));
+        mRender.CreatePurposeAttr().Set(UsdGeomTokens->render);
+
+        UsdGeomMesh mProxy = DefineQuadMesh(stage, SdfPath("/World/ProxyMesh"), 1.0f);
+        UsdGeomXformCommonAPI(mProxy).SetTranslate(GfVec3d(0.0, 0.0, 4.0));
+        mProxy.CreatePurposeAttr().Set(UsdGeomTokens->proxy);
+
+        UsdGeomMesh mGuide = DefineQuadMesh(stage, SdfPath("/World/GuideMesh"), 1.0f);
+        UsdGeomXformCommonAPI(mGuide).SetTranslate(GfVec3d(0.0, 0.0, 6.0));
+        mGuide.CreatePurposeAttr().Set(UsdGeomTokens->guide);
+
+        // x=10: default only (purpose unset) at z=1
+        UsdGeomMesh mUnsetOnly = DefineQuadMesh(stage, SdfPath("/World/UnsetOnly"), 1.0f);
+        UsdGeomXformCommonAPI(mUnsetOnly).SetTranslate(GfVec3d(10.0, 0.0, 1.0));
+
+        // x=20, x=25: Parent Xform has purpose="proxy".
+        // In OpenUSD, inheritable parent purpose applies to descendants without authored purpose (ChildInherited -> proxy),
+        // while a descendant with its own authored purpose overrides it (ChildOverrideRender -> render).
+        UsdGeomXform proxyGroup = UsdGeomXform::Define(stage, SdfPath("/World/ProxyGroup"));
+        proxyGroup.CreatePurposeAttr().Set(UsdGeomTokens->proxy);
+        UsdGeomMesh childInherited = DefineQuadMesh(stage, SdfPath("/World/ProxyGroup/ChildInherited"), 1.0f);
+        UsdGeomXformCommonAPI(childInherited).SetTranslate(GfVec3d(20.0, 0.0, 1.0));
+        UsdGeomMesh childOverrideRender = DefineQuadMesh(stage, SdfPath("/World/ProxyGroup/ChildOverrideRender"), 1.0f);
+        UsdGeomXformCommonAPI(childOverrideRender).SetTranslate(GfVec3d(25.0, 0.0, 3.0));
+        childOverrideRender.CreatePurposeAttr().Set(UsdGeomTokens->render);
+
+        if (childInherited.ComputePurpose() != UsdGeomTokens->proxy ||
+            childOverrideRender.ComputePurpose() != UsdGeomTokens->render) {
+            return fail("unexpected OpenUSD ComputePurpose baseline");
+        }
+
+        // x=30, x=40: instanceable prims
+        stage->CreateClassPrim(SdfPath("/_PurposeLib"));
+        UsdGeomXform libGroup = UsdGeomXform::Define(stage, SdfPath("/_PurposeLib/Asset"));
+        DefineQuadMesh(stage, SdfPath("/_PurposeLib/Asset/Body"), 1.0f);
+        UsdGeomMesh libGuide = DefineQuadMesh(stage, SdfPath("/_PurposeLib/Asset/Cage"), 1.0f);
+        UsdGeomXformCommonAPI(libGuide).SetTranslate(GfVec3d(0.0, 0.0, 2.0));
+        libGuide.CreatePurposeAttr().Set(UsdGeomTokens->guide);
+
+        UsdGeomXform instDefault = UsdGeomXform::Define(stage, SdfPath("/World/InstDefault"));
+        instDefault.GetPrim().GetReferences().AddInternalReference(SdfPath("/_PurposeLib/Asset"));
+        instDefault.GetPrim().SetInstanceable(true);
+        UsdGeomXformCommonAPI(instDefault).SetTranslate(GfVec3d(30.0, 0.0, 1.0));
+
+        UsdGeomXform instProxy = UsdGeomXform::Define(stage, SdfPath("/World/InstProxy"));
+        instProxy.GetPrim().GetReferences().AddInternalReference(SdfPath("/_PurposeLib/Asset"));
+        instProxy.GetPrim().SetInstanceable(true);
+        instProxy.CreatePurposeAttr().Set(UsdGeomTokens->proxy);
+        UsdGeomXformCommonAPI(instProxy).SetTranslate(GfVec3d(40.0, 0.0, 1.0));
+
+        if (UsdGeomImageable(stage->GetPrimAtPath(SdfPath("/World/InstProxy/Body"))).ComputePurpose() != UsdGeomTokens->proxy ||
+            UsdGeomImageable(stage->GetPrimAtPath(SdfPath("/World/InstProxy/Cage"))).ComputePurpose() != UsdGeomTokens->guide) {
+            return fail("unexpected OpenUSD instanceable ComputePurpose baseline");
+        }
+
+        // x=50, x=60: PointInstancers sharing the same prototype containing Base(unset, z=0), HiRes(render, z=1), LoRes(proxy, z=3)
+        UsdGeomScope piProtos = UsdGeomScope::Define(stage, SdfPath("/PurposeProtos"));
+        piProtos.CreateVisibilityAttr().Set(UsdGeomTokens->invisible);
+        UsdGeomXform piProto = UsdGeomXform::Define(stage, SdfPath("/PurposeProtos/Asset"));
+        DefineQuadMesh(stage, SdfPath("/PurposeProtos/Asset/Base"), 1.0f);
+        UsdGeomMesh piProtoRender = DefineQuadMesh(stage, SdfPath("/PurposeProtos/Asset/HiRes"), 1.0f);
+        UsdGeomXformCommonAPI(piProtoRender).SetTranslate(GfVec3d(0.0, 0.0, 1.0));
+        piProtoRender.CreatePurposeAttr().Set(UsdGeomTokens->render);
+        UsdGeomMesh piProtoProxy = DefineQuadMesh(stage, SdfPath("/PurposeProtos/Asset/LoRes"), 1.0f);
+        UsdGeomXformCommonAPI(piProtoProxy).SetTranslate(GfVec3d(0.0, 0.0, 3.0));
+        piProtoProxy.CreatePurposeAttr().Set(UsdGeomTokens->proxy);
+
+        UsdGeomPointInstancer piDefault = UsdGeomPointInstancer::Define(stage, SdfPath("/World/PIDefault"));
+        piDefault.CreatePrototypesRel().SetTargets(SdfPathVector{ piProto.GetPath() });
+        piDefault.CreateProtoIndicesAttr().Set(VtIntArray{ 0 });
+        piDefault.CreatePositionsAttr().Set(VtArray<GfVec3f>{ { 50.0f, 0.0f, 0.0f } });
+
+        UsdGeomPointInstancer piProxy = UsdGeomPointInstancer::Define(stage, SdfPath("/World/PIProxy"));
+        piProxy.CreatePurposeAttr().Set(UsdGeomTokens->proxy);
+        piProxy.CreatePrototypesRel().SetTargets(SdfPathVector{ piProto.GetPath() });
+        piProxy.CreateProtoIndicesAttr().Set(VtIntArray{ 0 });
+        piProxy.CreatePositionsAttr().Set(VtArray<GfVec3f>{ { 60.0f, 0.0f, 0.0f } });
+
+        // x=70: SkelRoot with Skeleton (schema fallback purpose="guide") and render/proxy skinned meshes shifted by z=+4
+        UsdSkelRoot skelRoot = UsdSkelRoot::Define(stage, SdfPath("/World/PurposeSkelRoot"));
+        UsdGeomXformCommonAPI(skelRoot).SetTranslate(GfVec3d(70.0, 0.0, 0.0));
+        UsdSkelSkeleton skel = UsdSkelSkeleton::Define(stage, SdfPath("/World/PurposeSkelRoot/Skel"));
+        skel.CreateJointsAttr().Set(VtTokenArray{ TfToken("Root") });
+        skel.CreateBindTransformsAttr().Set(VtMatrix4dArray{ GfMatrix4d(1.0) });
+        skel.CreateRestTransformsAttr().Set(VtMatrix4dArray{ GfMatrix4d(1.0) });
+        UsdSkelAnimation anim = UsdSkelAnimation::Define(stage, SdfPath("/World/PurposeSkelRoot/Anim"));
+        anim.CreateJointsAttr().Set(VtTokenArray{ TfToken("Root") });
+        anim.CreateTranslationsAttr().Set(VtVec3fArray{ GfVec3f(0.0f, 0.0f, 4.0f) });
+        anim.CreateRotationsAttr().Set(VtQuatfArray{ GfQuatf::GetIdentity() });
+        anim.CreateScalesAttr().Set(VtVec3hArray{ GfVec3h(1.0f, 1.0f, 1.0f) });
+        UsdSkelBindingAPI::Apply(skel.GetPrim()).CreateAnimationSourceRel().SetTargets(SdfPathVector{ anim.GetPath() });
+
+        UsdGeomMesh skelRender = DefineQuadMesh(stage, SdfPath("/World/PurposeSkelRoot/SkinnedRender"), 1.0f);
+        skelRender.CreatePurposeAttr().Set(UsdGeomTokens->render);
+        UsdSkelBindingAPI srb = UsdSkelBindingAPI::Apply(skelRender.GetPrim());
+        srb.CreateSkeletonRel().SetTargets(SdfPathVector{ skel.GetPath() });
+        srb.CreateJointIndicesPrimvar(false, 1).Set(VtIntArray(4, 0));
+        srb.CreateJointWeightsPrimvar(false, 1).Set(VtFloatArray(4, 1.0f));
+
+        UsdGeomMesh skelProxy = DefineQuadMesh(stage, SdfPath("/World/PurposeSkelRoot/SkinnedProxy"), 1.0f);
+        UsdGeomXformCommonAPI(skelProxy).SetTranslate(GfVec3d(0.0, 0.0, 2.0));
+        skelProxy.CreatePurposeAttr().Set(UsdGeomTokens->proxy);
+        UsdSkelBindingAPI spb = UsdSkelBindingAPI::Apply(skelProxy.GetPrim());
+        spb.CreateSkeletonRel().SetTargets(SdfPathVector{ skel.GetPath() });
+        spb.CreateJointIndicesPrimvar(false, 1).Set(VtIntArray(4, 0));
+        spb.CreateJointWeightsPrimvar(false, 1).Set(VtFloatArray(4, 1.0f));
+
+        auto rayAtX = [](double x) { return GfRay(GfVec3d(x, 0.0, 20.0), GfVec3d(0.0, 0.0, -1.0)); };
+        RaycastHit hit;
+
+        // Default purposes ({ default, render }): ignores proxy & guide
+        {
+            IRaycastContextPtr ctx = CreateRaycastContext(*stage);
+            // At x=0, guide(z=6) and proxy(z=4) are ignored -> hits render(z=2)
+            if (!ctx->Raycast(rayAtX(0.0), hit) || hit.primPath != SdfPath("/World/RenderMesh"))
+                return fail("default purpose filter should hit render and skip proxy/guide");
+            // At x=10, hits default (unset) mesh
+            if (!ctx->Raycast(rayAtX(10.0), hit) || hit.primPath != SdfPath("/World/UnsetOnly"))
+                return fail("default purpose filter should hit unset-purpose mesh");
+            // At x=20, unset child inherits proxy from ancestor -> must miss
+            if (ctx->Raycast(rayAtX(20.0), hit))
+                return fail("default purpose filter should skip child inheriting proxy");
+            // At x=25, child with authored purpose=render overrides ancestor proxy -> must hit
+            if (!ctx->Raycast(rayAtX(25.0), hit) || hit.primPath != SdfPath("/World/ProxyGroup/ChildOverrideRender"))
+                return fail("default purpose filter should hit child overriding ancestor proxy with render");
+            // At x=30, instanceable default hits Body(z=1), skips guide Cage(z=3)
+            if (!ctx->Raycast(rayAtX(30.0), hit) ||
+                hit.primPath != SdfPath("/World/InstDefault/Body") ||
+                !NearVec3f(hit.position, GfVec3f(30.0f, 0.0f, 1.0f)))
+                return fail("default purpose filter should hit instanceable Body and skip guide Cage");
+            // At x=40, InstProxy makes Body inherit proxy and Cage is guide -> must miss
+            if (ctx->Raycast(rayAtX(40.0), hit))
+                return fail("default purpose filter should skip InstProxy (proxy Body & guide Cage)");
+            // At x=50, PointInstancer hits HiRes (render, z=1) and skips LoRes (proxy, z=3)
+            if (!ctx->Raycast(rayAtX(50.0), hit) ||
+                hit.primPath != SdfPath("/PurposeProtos/Asset/HiRes") ||
+                !NearVec3f(hit.position, GfVec3f(50.0f, 0.0f, 1.0f)))
+                return fail("default purpose filter should hit PointInstancer render mesh and skip proxy mesh");
+            // At x=70, SkelRoot hits SkinnedRender at deformed z=4 (even though Skeleton has guide purpose) and skips SkinnedProxy
+            if (!ctx->Raycast(rayAtX(70.0), hit) ||
+                hit.primPath != SdfPath("/World/PurposeSkelRoot/SkinnedRender") ||
+                !NearVec3f(hit.position, GfVec3f(70.0f, 0.0f, 4.0f)))
+                return fail("default purpose filter should hit skinned render mesh and skip skinned proxy mesh");
+        }
+
+        // Explicit { proxy } only (via CreateRaycastContext and RaycastMesh)
+        {
+            const std::array<TfToken, 1> proxyOnly{ UsdGeomTokens->proxy };
+            IRaycastContextPtr ctx = CreateRaycastContext(*stage, UsdTimeCode::Default(), {}, proxyOnly);
+            if (!ctx->Raycast(rayAtX(0.0), hit) || hit.primPath != SdfPath("/World/ProxyMesh"))
+                return fail("proxy-only filter should hit ProxyMesh");
+            if (ctx->Raycast(rayAtX(10.0), hit))
+                return fail("proxy-only filter should skip default-purpose mesh");
+            if (!ctx->Raycast(rayAtX(20.0), hit) || hit.primPath != SdfPath("/World/ProxyGroup/ChildInherited"))
+                return fail("proxy-only filter should hit child inheriting proxy from ancestor");
+            if (ctx->Raycast(rayAtX(25.0), hit))
+                return fail("proxy-only filter should skip child overriding proxy with render");
+            if (ctx->Raycast(rayAtX(30.0), hit))
+                return fail("proxy-only filter should skip default instanceable prim");
+            // At x=40, InstProxy makes unset Body inherit proxy (z=1), while guide Cage(z=3) is skipped
+            if (!ctx->Raycast(rayAtX(40.0), hit) ||
+                hit.primPath != SdfPath("/World/InstProxy/Body") ||
+                !NearVec3f(hit.position, GfVec3f(40.0f, 0.0f, 1.0f)))
+                return fail("proxy-only filter should hit InstProxy/Body inheriting proxy");
+            // At x=50, PIDefault selects LoRes (proxy, z=3)
+            if (!ctx->Raycast(rayAtX(50.0), hit) ||
+                hit.primPath != SdfPath("/PurposeProtos/Asset/LoRes") ||
+                !NearVec3f(hit.position, GfVec3f(50.0f, 0.0f, 3.0f)))
+                return fail("proxy-only filter should hit PointInstancer proxy mesh");
+            // At x=60, PIProxy selects LoRes(z=3); when LoRes is ignored, Base(z=0) also hits via inherited proxy
+            if (!ctx->Raycast(rayAtX(60.0), hit) ||
+                hit.primPath != SdfPath("/PurposeProtos/Asset/LoRes") ||
+                hit.instancerPath != SdfPath("/World/PIProxy"))
+                return fail("proxy-only filter should hit PIProxy LoRes");
+            const std::array<SdfPath, 1> ignoreLoRes{ SdfPath("/PurposeProtos/Asset/LoRes") };
+            if (!RaycastMesh(*stage, rayAtX(60.0), hit, UsdTimeCode::Default(), ignoreLoRes, proxyOnly) ||
+                hit.primPath != SdfPath("/PurposeProtos/Asset/Base") ||
+                hit.instancerPath != SdfPath("/World/PIProxy"))
+                return fail("proxy-only filter should hit PIProxy Base inheriting proxy from instancer");
+            // At x=70, SkinnedProxy hits at deformed z=4 (geomBindTransform is identity, translated by joint z=+4)
+            if (!ctx->Raycast(rayAtX(70.0), hit) ||
+                hit.primPath != SdfPath("/World/PurposeSkelRoot/SkinnedProxy") ||
+                !NearVec3f(hit.position, GfVec3f(70.0f, 0.0f, 4.0f)))
+                return fail("proxy-only filter should hit SkinnedProxy");
+
+            // RaycastMesh() single-shot overload
+            if (!RaycastMesh(*stage, rayAtX(0.0), hit, UsdTimeCode::Default(), {}, proxyOnly) ||
+                hit.primPath != SdfPath("/World/ProxyMesh"))
+                return fail("RaycastMesh proxy-only filter failed");
+        }
+
+        // Explicit { default } only: verifies shared prototype cache separates PIDefault (Base=default) vs PIProxy (Base=proxy)
+        {
+            const std::array<TfToken, 1> defaultOnly{ UsdGeomTokens->default_ };
+            IRaycastContextPtr ctx = CreateRaycastContext(*stage, UsdTimeCode::Default(), {}, defaultOnly);
+            if (!ctx->Raycast(rayAtX(50.0), hit) ||
+                hit.primPath != SdfPath("/PurposeProtos/Asset/Base") ||
+                hit.instancerPath != SdfPath("/World/PIDefault"))
+                return fail("default-only filter should hit PIDefault Base");
+            if (ctx->Raycast(rayAtX(60.0), hit))
+                return fail("default-only filter should miss PIProxy where Base inherits proxy");
+        }
+
+        // Explicit { guide } only
+        {
+            const std::array<TfToken, 1> guideOnly{ UsdGeomTokens->guide };
+            IRaycastContextPtr ctx = CreateRaycastContext(*stage, UsdTimeCode::Default(), {}, guideOnly);
+            if (!ctx->Raycast(rayAtX(0.0), hit) || hit.primPath != SdfPath("/World/GuideMesh"))
+                return fail("guide-only filter should hit GuideMesh");
+            if (!ctx->Raycast(rayAtX(30.0), hit) ||
+                hit.primPath != SdfPath("/World/InstDefault/Cage") ||
+                !NearVec3f(hit.position, GfVec3f(30.0f, 0.0f, 3.0f)))
+                return fail("guide-only filter should hit instanceable guide Cage");
+            if (!ctx->Raycast(rayAtX(40.0), hit) ||
+                hit.primPath != SdfPath("/World/InstProxy/Cage") ||
+                !NearVec3f(hit.position, GfVec3f(40.0f, 0.0f, 3.0f)))
+                return fail("guide-only filter should hit InstProxy/Cage whose authored guide overrides proxy");
+        }
+
+        // Explicit { render } only (excludes default/unset)
+        {
+            const std::array<TfToken, 1> renderOnly{ UsdGeomTokens->render };
+            if (!RaycastMesh(*stage, rayAtX(0.0), hit, UsdTimeCode::Default(), {}, renderOnly) ||
+                hit.primPath != SdfPath("/World/RenderMesh"))
+                return fail("render-only filter should hit RenderMesh");
+            if (RaycastMesh(*stage, rayAtX(10.0), hit, UsdTimeCode::Default(), {}, renderOnly))
+                return fail("render-only filter should exclude unset (default) mesh");
+            if (!RaycastMesh(*stage, rayAtX(25.0), hit, UsdTimeCode::Default(), {}, renderOnly) ||
+                hit.primPath != SdfPath("/World/ProxyGroup/ChildOverrideRender"))
+                return fail("render-only filter should hit ChildOverrideRender");
+        }
+
+        // Explicit { default, proxy } (excludes render & guide)
+        {
+            const std::array<TfToken, 2> defaultAndProxy{ UsdGeomTokens->default_, UsdGeomTokens->proxy };
+            IRaycastContextPtr ctx = CreateRaycastContext(*stage, UsdTimeCode::Default(), {}, defaultAndProxy);
+            if (!ctx->Raycast(rayAtX(0.0), hit) || hit.primPath != SdfPath("/World/ProxyMesh"))
+                return fail("default+proxy filter should hit ProxyMesh over DefaultMesh and skip GuideMesh");
+            if (!ctx->Raycast(rayAtX(10.0), hit) || hit.primPath != SdfPath("/World/UnsetOnly"))
+                return fail("default+proxy filter should hit UnsetOnly");
+            // When ProxyMesh is ignored, falls through to DefaultMesh (z=0), skipping RenderMesh (z=2)
+            const std::array<SdfPath, 1> ignoreProxy{ SdfPath("/World/ProxyMesh") };
+            if (!RaycastMesh(*stage, rayAtX(0.0), hit, UsdTimeCode::Default(), ignoreProxy, defaultAndProxy) ||
+                hit.primPath != SdfPath("/World/DefaultMesh"))
+                return fail("default+proxy with ProxyMesh ignored should skip RenderMesh and hit DefaultMesh");
         }
     }
 
