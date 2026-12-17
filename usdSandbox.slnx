@@ -5,11 +5,13 @@
   <Project Path="src/setup/setup.vcxproj" Id="9b9e8926-2ba4-46f2-94f3-ebb3c2867a24" />
   <Project Path="src/hdTransfer/hdTransfer.vcxproj" Id="c87a4a5c-7286-4f6a-9096-b424e9bf045a" />
   <Folder Name="/tests/">
+    <Project Path="src/hioDDS/testHioDDS.vcxproj" Id="d8c42a9e-6f1b-4a3d-8e52-7b9d4c2f1e63" />
     <Project Path="src/istGltf/testGltf.vcxproj" Id="cb452533-cb61-4a92-a329-21346aa6913b" />
     <Project Path="src/test/test.vcxproj" Id="0089ae0e-e430-4217-90be-61e3a55cd34d" />
     <Project Path="src/test/testFastBounds.vcxproj" Id="49f51916-d90a-4e66-9d8f-e63dda415c10" />
     <Project Path="src/test/testMouseHWheel.vcxproj" Id="7c4e9b21-6a3f-4d85-9c12-8e5a2f1b7d40" />
   </Folder>
+  <Project Path="src/hioDDS/hioDDS.vcxproj" Id="a5d31f8b-4e2a-4d7c-9b61-3f8c2a1e9d40" />
   <Project Path="src/istAssetDatabase/istAssetDatabase.vcxproj" Id="4b2f9a3d-7e61-4c98-9d1a-52e38c10b7f4" />
   <Project Path="src/istGltf/istGltf.vcxproj" Id="b3c274a4-4c9e-4e16-96c8-9725d593e052" />
   <Project Path="src/hdIst/hdIst.vcxproj" Id="312a8557-5b33-4b6a-9906-79c722d7a89a" />

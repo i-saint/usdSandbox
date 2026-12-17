@@ -1,0 +1,24 @@
+﻿{
+    "Plugins": [
+        {
+            "Info": {
+                "Types": {
+                    "HioDDS": {
+                        "bases": [
+                            "HioImage"
+                        ],
+                        "imageTypes": [
+                            "dds"
+                        ],
+                        "precedence": 30
+                    }
+                }
+            },
+            "LibraryPath": "../hioDDS.dll",
+            "Name": "hioDDS",
+            "ResourcePath": ".",
+            "Root": ".",
+            "Type": "library"
+        }
+    ]
+}
